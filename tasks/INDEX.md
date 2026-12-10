@@ -24,3 +24,14 @@ Complete tasks in dependency order. Each task should be assigned independently a
 | WG-018 | P2 | systemd, Docker and release packaging | WG-001, WG-016 |
 
 Use `tasks/WG-NNN-*.md` for scope, exclusions, acceptance criteria, tests, and documentation changes.
+
+## GitHub implementation issues
+
+- [WG-001 — Rust scaffold and CI](https://github.com/aliasfoxkde/WebGate/issues/2)
+- [WG-002–WG-005 — Runtime contracts and recovery](https://github.com/aliasfoxkde/WebGate/issues/3)
+- [WG-006 — Browser supervisor](https://github.com/aliasfoxkde/WebGate/issues/4)
+- [WG-007–WG-009 — Lightpanda, OpenAI API, provider adapters](https://github.com/aliasfoxkde/WebGate/issues/5)
+- [WG-010 — Crawl4AI adapter](https://github.com/aliasfoxkde/WebGate/issues/6)
+- [WG-011–WG-014 — Evidence, connectors, research](https://github.com/aliasfoxkde/WebGate/issues/7)
+- [WG-015 — MCP server](https://github.com/aliasfoxkde/WebGate/issues/8)
+- [WG-016–WG-018 — Security, media, deployment](https://github.com/aliasfoxkde/WebGate/issues/9)
