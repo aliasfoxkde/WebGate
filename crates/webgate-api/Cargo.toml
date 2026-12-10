@@ -8,4 +8,5 @@ rust-version.workspace = true
 [dependencies]
 axum.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 webgate-core = { path = "../webgate-core" }
