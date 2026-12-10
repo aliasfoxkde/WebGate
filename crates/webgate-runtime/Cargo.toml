@@ -1,0 +1,13 @@
+[package]
+name = "webgate-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+tokio.workspace = true
+webgate-core = { path = "../webgate-core" }
+webgate-browser = { path = "../webgate-browser" }
+webgate-providers = { path = "../webgate-providers" }
+webgate-connectors = { path = "../webgate-connectors" }
