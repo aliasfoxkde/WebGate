@@ -3,9 +3,15 @@
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use webgate_core::{ChatCompletionRequest, WebGateError};
+use webgate_core::{ChatCompletionChunk, ChatCompletionRequest, WebGateError};
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+pub mod presets;
+pub mod webchat;
+
+pub use presets::builtin_presets;
+pub use webchat::{GenericWebChatAdapter, WebChatConfig};
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ProviderCapabilities {
     pub chat: bool,
     pub streaming: bool,
@@ -37,6 +43,28 @@ pub trait ProviderAdapter: Send + Sync {
     fn descriptor(&self) -> ProviderDescriptor;
     async fn complete(&self, request: ChatCompletionRequest)
     -> Result<ProviderReply, WebGateError>;
+    /// Stream the completion as OpenAI-compatible chunks. The default
+    /// implementation runs `complete` and emits the full text as a single
+    /// chunk; providers with true token streaming override this.
+    async fn stream(
+        &self,
+        request: ChatCompletionRequest,
+    ) -> Result<Vec<ChatCompletionChunk>, WebGateError> {
+        let model = request.model.clone();
+        let reply = self.complete(request).await?;
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let id = format!("chatcmpl-{}-{}", self.descriptor().id, nanos);
+        Ok(vec![ChatCompletionChunk::delta(
+            &id,
+            &model,
+            Some("assistant"),
+            Some(&reply.text),
+            Some("stop"),
+        )])
+    }
 }
 
 use std::collections::HashMap;
