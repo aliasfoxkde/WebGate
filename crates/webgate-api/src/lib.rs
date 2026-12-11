@@ -44,6 +44,7 @@ pub fn router(runtime: WebGateRuntime, config: ApiConfig) -> Router {
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/research", post(research))
         .route("/v1/fetch", post(fetch))
+        .route("/v1/crawl", post(crawl))
         .with_state(state)
 }
 
@@ -60,6 +61,12 @@ pub struct ResearchRequest {
 #[derive(serde::Deserialize, serde::Serialize)]
 pub struct FetchRequest {
     pub connector: String,
+    pub url: String,
+}
+
+/// Request body for `/v1/crawl`.
+#[derive(serde::Deserialize, serde::Serialize)]
+pub struct CrawlRequest {
     pub url: String,
 }
 
@@ -176,6 +183,31 @@ async fn fetch(
     }
 }
 
+async fn crawl(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Json(req): Json<CrawlRequest>,
+) -> Response {
+    if let Err(resp) = ensure_authorized(&headers, &state.config) {
+        return resp;
+    }
+    // SSRF guard: validate the URL against the egress policy before crawling.
+    let resolver = SystemDnsResolver;
+    if let Err(e) = validate_egress_url(&req.url, &state.config.egress, &resolver) {
+        return error_response(&e);
+    }
+    let url = match url::Url::parse(&req.url) {
+        Ok(u) => u,
+        Err(e) => {
+            return error_response(&WebGateError::InvalidRequest(format!("invalid url: {e}")));
+        }
+    };
+    match state.runtime.crawl(url).await {
+        Ok(output) => Json(serde_json::json!({ "crawl": output })).into_response(),
+        Err(e) => error_response(&e),
+    }
+}
+
 /// Enforce the optional bearer token. Returns an error response when the
 /// token is configured and the request does not present it.
 fn ensure_authorized(headers: &HeaderMap, config: &ApiConfig) -> Result<(), Response> {
@@ -270,6 +302,7 @@ mod tests {
             ProviderRegistry::new(),
             ConnectorRegistry::new(),
             Scheduler::new(RuntimeLimits::new(4, 4, 4), Duration::from_secs(30)),
+            None,
         )
     }
 

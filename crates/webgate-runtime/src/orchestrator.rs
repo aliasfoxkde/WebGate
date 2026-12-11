@@ -21,6 +21,7 @@ pub struct WebGateRuntime {
     scheduler: Scheduler,
     jobs: JobStore,
     sessions: SessionStore,
+    crawl4ai: Option<Arc<webgate_connectors::Crawl4AiClient>>,
 }
 
 impl WebGateRuntime {
@@ -28,6 +29,7 @@ impl WebGateRuntime {
         providers: ProviderRegistry,
         connectors: ConnectorRegistry,
         scheduler: Scheduler,
+        crawl4ai: Option<Arc<webgate_connectors::Crawl4AiClient>>,
     ) -> Self {
         Self {
             providers,
@@ -35,6 +37,7 @@ impl WebGateRuntime {
             scheduler,
             jobs: JobStore::default(),
             sessions: SessionStore::default(),
+            crawl4ai,
         }
     }
 
@@ -110,6 +113,19 @@ impl WebGateRuntime {
         connector.fetch(url).await
     }
 
+    /// Crawl a URL using the Crawl4AI sidecar.
+    pub async fn crawl(
+        &self,
+        url: url::Url,
+    ) -> Result<webgate_connectors::CrawlOutput, WebGateError> {
+        let client = self.crawl4ai.as_ref().ok_or_else(|| {
+            WebGateError::BackendNotConfigured(
+                "Crawl4AI sidecar is not configured".to_string(),
+            )
+        })?;
+        client.crawl(url.as_str()).await
+    }
+
     fn route_provider(
         &self,
         model: &str,
@@ -169,6 +185,7 @@ mod tests {
             providers,
             connectors,
             Scheduler::new(RuntimeLimits::new(4, 4, 4), Duration::from_secs(30)),
+            None,
         )
     }
 

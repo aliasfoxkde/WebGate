@@ -39,7 +39,7 @@ impl Default for Crawl4AiConfig {
 }
 
 /// Normalized crawl output.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CrawlOutput {
     pub url: String,
     pub markdown: Option<String>,

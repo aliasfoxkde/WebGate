@@ -59,7 +59,7 @@ fn build_runtime() -> WebGateRuntime {
         ),
         Duration::from_secs(120),
     );
-    WebGateRuntime::new(providers, connectors, scheduler)
+    WebGateRuntime::new(providers, connectors, scheduler, None)
 }
 
 fn api_config() -> ApiConfig {

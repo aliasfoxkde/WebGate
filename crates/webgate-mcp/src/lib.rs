@@ -310,6 +310,7 @@ mod tests {
             ProviderRegistry::new(),
             ConnectorRegistry::new(),
             Scheduler::new(RuntimeLimits::new(4, 4, 4), Duration::from_secs(30)),
+            None,
         )
     }
 
