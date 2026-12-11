@@ -11,4 +11,9 @@ serde.workspace = true
 url.workspace = true
 serde_json.workspace = true
 parking_lot = "0.12"
+reqwest.workspace = true
+quick-xml.workspace = true
 webgate-core = { path = "../webgate-core" }
+
+[dev-dependencies]
+tokio.workspace = true

@@ -5,6 +5,20 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 use webgate_core::WebGateError;
 
+pub mod crawl4ai;
+pub mod github;
+pub mod http;
+pub mod reddit;
+pub mod rss;
+pub mod x;
+
+pub use crawl4ai::{Crawl4AiClient, Crawl4AiConfig, CrawlOutput};
+pub use github::{GitHubConfig, GitHubConnector};
+pub use http::{HttpClient, HttpResponse};
+pub use reddit::{RedditConfig, RedditConnector};
+pub use rss::{RssConfig, RssConnector};
+pub use x::{XConfig, XConnector};
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ConnectorDescriptor {
     pub id: String,
