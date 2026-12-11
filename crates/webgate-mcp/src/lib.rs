@@ -118,6 +118,19 @@ impl McpServer {
                 true,
             ));
         }
+        tools.push(tool(
+            "webgate.crawl",
+            "Crawl a URL using the Crawl4AI sidecar. Network read; SSRF-validated; content is untrusted.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "url": { "type": "string" }
+                },
+                "required": ["url"]
+            }),
+            true,
+            true,
+        ));
         if self.config.allow_provider_submission && !self.runtime.providers().list().is_empty() {
             tools.push(tool(
                 "webgate.providers.chat",
@@ -149,6 +162,7 @@ impl McpServer {
             "webgate.providers.list" => self.tool_providers_list(),
             "webgate.web.search" => self.tool_web_search(&arguments).await,
             "webgate.web.fetch" => self.tool_web_fetch(&arguments).await,
+            "webgate.crawl" => self.tool_crawl(&arguments).await,
             "webgate.providers.chat" => self.tool_provider_chat(&arguments).await,
             other => Err(WebGateError::InvalidRequest(format!(
                 "unknown tool: {other}"
@@ -193,6 +207,17 @@ impl McpServer {
             .map_err(|e| WebGateError::InvalidRequest(format!("invalid url: {e}")))?;
         let record = self.runtime.fetch_evidence(connector, url).await?;
         serialize(&record)
+    }
+
+    async fn tool_crawl(&self, args: &Value) -> Result<String, WebGateError> {
+        let url_str = require_str(args, "url")?;
+        // SSRF guard: validate before any network egress.
+        let resolver = SystemDnsResolver;
+        validate_egress_url(url_str, &self.config.egress, &resolver)?;
+        let url = url::Url::parse(url_str)
+            .map_err(|e| WebGateError::InvalidRequest(format!("invalid url: {e}")))?;
+        let output = self.runtime.crawl(url).await?;
+        serialize(&output)
     }
 
     async fn tool_provider_chat(&self, args: &Value) -> Result<String, WebGateError> {
