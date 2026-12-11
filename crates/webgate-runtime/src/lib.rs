@@ -145,6 +145,116 @@ impl CircuitBreaker {
     }
 }
 
+use parking_lot::RwLock;
+use std::collections::HashMap;
+use webgate_core::{Id, OperationState, Session};
+
+/// In-memory job store for durable job tracking.
+#[derive(Clone, Default)]
+pub struct JobStore {
+    jobs: Arc<RwLock<HashMap<Id, Job>>>,
+}
+
+impl JobStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn insert(&self, job: Job) {
+        self.jobs.write().insert(job.job_id, job);
+    }
+
+    pub fn get(&self, job_id: Id) -> Option<Job> {
+        self.jobs.read().get(&job_id).cloned()
+    }
+
+    pub fn update_state(&self, job_id: Id, state: OperationState) -> Result<(), WebGateError> {
+        let mut jobs = self.jobs.write();
+        let job = jobs
+            .get_mut(&job_id)
+            .ok_or_else(|| WebGateError::InvalidRequest(format!("job not found: {job_id}")))?;
+        job.state = state;
+        job.updated_at = chrono::Utc::now().to_rfc3339();
+        Ok(())
+    }
+
+    pub fn update_result(&self, job_id: Id, result: serde_json::Value) -> Result<(), WebGateError> {
+        let mut jobs = self.jobs.write();
+        let job = jobs
+            .get_mut(&job_id)
+            .ok_or_else(|| WebGateError::InvalidRequest(format!("job not found: {job_id}")))?;
+        job.result = Some(result);
+        job.state = OperationState::Completed;
+        job.updated_at = chrono::Utc::now().to_rfc3339();
+        Ok(())
+    }
+
+    pub fn update_error(&self, job_id: Id, error: String) -> Result<(), WebGateError> {
+        let mut jobs = self.jobs.write();
+        let job = jobs
+            .get_mut(&job_id)
+            .ok_or_else(|| WebGateError::InvalidRequest(format!("job not found: {job_id}")))?;
+        job.error = Some(error);
+        job.state = OperationState::Failed;
+        job.updated_at = chrono::Utc::now().to_rfc3339();
+        Ok(())
+    }
+
+    pub fn list(&self) -> Vec<Job> {
+        self.jobs.read().values().cloned().collect()
+    }
+}
+
+/// In-memory session store for browser/provider session tracking.
+#[derive(Clone, Default)]
+pub struct SessionStore {
+    sessions: Arc<RwLock<HashMap<Id, Session>>>,
+}
+
+impl SessionStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn insert(&self, session: Session) {
+        self.sessions.write().insert(session.session_id, session);
+    }
+
+    pub fn get(&self, session_id: Id) -> Option<Session> {
+        self.sessions.read().get(&session_id).cloned()
+    }
+
+    pub fn remove(&self, session_id: Id) -> Option<Session> {
+        self.sessions.write().remove(&session_id)
+    }
+
+    pub fn list(&self) -> Vec<Session> {
+        self.sessions.read().values().cloned().collect()
+    }
+}
+
+/// Recovery state machine for conservative remote submission handling.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RecoveryDecision {
+    /// Safe to retry: operation failed before remote submission.
+    RetrySafe,
+    /// Do not retry: remote submission status is unknown.
+    DoNotRetry,
+    /// Operation completed successfully.
+    Completed,
+}
+
+/// Determines recovery action based on operation outcome.
+pub fn determine_recovery(outcome: &webgate_core::OperationOutcome) -> RecoveryDecision {
+    match outcome.state {
+        OperationState::Completed => RecoveryDecision::Completed,
+        OperationState::FailedBeforeSubmit if outcome.retry_safe => RecoveryDecision::RetrySafe,
+        OperationState::CompletionUnknown => RecoveryDecision::DoNotRetry,
+        _ if outcome.remote_submitted => RecoveryDecision::DoNotRetry,
+        _ => RecoveryDecision::RetrySafe,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -224,5 +334,111 @@ mod tests {
         cb.record_success();
         assert!(cb.allow());
         assert_eq!(cb.state(), CircuitState::Closed);
+    }
+
+    #[test]
+    fn job_store_insert_and_get() {
+        let store = JobStore::new();
+        let job = test_job(JobKind::ChatCompletion);
+        let job_id = job.job_id;
+        store.insert(job);
+        let retrieved = store.get(job_id).unwrap();
+        assert_eq!(retrieved.job_id, job_id);
+        assert_eq!(retrieved.kind, JobKind::ChatCompletion);
+    }
+
+    #[test]
+    fn job_store_update_state() {
+        let store = JobStore::new();
+        let job = test_job(JobKind::Research);
+        let job_id = job.job_id;
+        store.insert(job);
+        store
+            .update_state(job_id, OperationState::Submitted)
+            .unwrap();
+        let updated = store.get(job_id).unwrap();
+        assert_eq!(updated.state, OperationState::Submitted);
+    }
+
+    #[test]
+    fn job_store_update_result() {
+        let store = JobStore::new();
+        let job = test_job(JobKind::ChatCompletion);
+        let job_id = job.job_id;
+        store.insert(job);
+        store
+            .update_result(job_id, serde_json::json!({"response": "test"}))
+            .unwrap();
+        let updated = store.get(job_id).unwrap();
+        assert_eq!(updated.state, OperationState::Completed);
+        assert!(updated.result.is_some());
+    }
+
+    #[test]
+    fn job_store_update_error() {
+        let store = JobStore::new();
+        let job = test_job(JobKind::ChatCompletion);
+        let job_id = job.job_id;
+        store.insert(job);
+        store
+            .update_error(job_id, "test error".to_string())
+            .unwrap();
+        let updated = store.get(job_id).unwrap();
+        assert_eq!(updated.state, OperationState::Failed);
+        assert_eq!(updated.error, Some("test error".to_string()));
+    }
+
+    #[test]
+    fn session_store_insert_and_get() {
+        let store = SessionStore::new();
+        let session = Session {
+            session_id: uuid::Uuid::new_v4(),
+            owner: "test-owner".to_string(),
+            profile_key: Some("profile-1".to_string()),
+            created_at: "2026-01-01T00:00:00Z".to_string(),
+            expires_at: None,
+            metadata: serde_json::json!({}),
+        };
+        let session_id = session.session_id;
+        store.insert(session);
+        let retrieved = store.get(session_id).unwrap();
+        assert_eq!(retrieved.session_id, session_id);
+        assert_eq!(retrieved.owner, "test-owner");
+    }
+
+    #[test]
+    fn session_store_remove() {
+        let store = SessionStore::new();
+        let session = Session {
+            session_id: uuid::Uuid::new_v4(),
+            owner: "test-owner".to_string(),
+            profile_key: None,
+            created_at: "2026-01-01T00:00:00Z".to_string(),
+            expires_at: None,
+            metadata: serde_json::json!({}),
+        };
+        let session_id = session.session_id;
+        store.insert(session);
+        let removed = store.remove(session_id).unwrap();
+        assert_eq!(removed.session_id, session_id);
+        assert!(store.get(session_id).is_none());
+    }
+
+    #[test]
+    fn recovery_decision_completed() {
+        let outcome = webgate_core::OperationOutcome::completed("done");
+        assert_eq!(determine_recovery(&outcome), RecoveryDecision::Completed);
+    }
+
+    #[test]
+    fn recovery_decision_retry_safe() {
+        let outcome = webgate_core::OperationOutcome::failed_before_submit("bad request");
+        assert_eq!(determine_recovery(&outcome), RecoveryDecision::RetrySafe);
+    }
+
+    #[test]
+    fn recovery_decision_do_not_retry() {
+        let outcome = webgate_core::OperationOutcome::completion_unknown("timeout");
+        assert_eq!(determine_recovery(&outcome), RecoveryDecision::DoNotRetry);
     }
 }
