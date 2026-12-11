@@ -35,8 +35,120 @@ pub struct ProviderReply {
 #[async_trait]
 pub trait ProviderAdapter: Send + Sync {
     fn descriptor(&self) -> ProviderDescriptor;
-    async fn complete(
-        &self,
-        request: ChatCompletionRequest,
-    ) -> Result<ProviderReply, WebGateError>;
+    async fn complete(&self, request: ChatCompletionRequest)
+    -> Result<ProviderReply, WebGateError>;
+}
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use parking_lot::RwLock;
+
+/// Registry of enabled provider adapters keyed by provider id.
+#[derive(Clone, Default)]
+pub struct ProviderRegistry {
+    adapters: Arc<RwLock<HashMap<String, Arc<dyn ProviderAdapter>>>>,
+}
+
+impl ProviderRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn register(&self, adapter: Arc<dyn ProviderAdapter>) {
+        let descriptor = adapter.descriptor();
+        if !descriptor.enabled {
+            return;
+        }
+        self.adapters.write().insert(descriptor.id.clone(), adapter);
+    }
+
+    pub fn get(&self, id: &str) -> Option<Arc<dyn ProviderAdapter>> {
+        self.adapters.read().get(id).cloned()
+    }
+
+    pub fn list(&self) -> Vec<ProviderDescriptor> {
+        self.adapters
+            .read()
+            .values()
+            .map(|a| a.descriptor())
+            .collect()
+    }
+
+    pub fn find_for_model(&self, model: &str) -> Option<Arc<dyn ProviderAdapter>> {
+        // Simple convention: provider id is the model prefix before the first colon.
+        let provider_id = model.split(':').next().unwrap_or(model);
+        self.get(provider_id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use async_trait::async_trait;
+    use webgate_core::{ChatCompletionRequest, WebGateError};
+
+    struct FakeProvider {
+        id: String,
+        enabled: bool,
+    }
+
+    #[async_trait]
+    impl ProviderAdapter for FakeProvider {
+        fn descriptor(&self) -> ProviderDescriptor {
+            ProviderDescriptor {
+                id: self.id.clone(),
+                display_name: self.id.clone(),
+                enabled: self.enabled,
+                capabilities: ProviderCapabilities {
+                    chat: true,
+                    streaming: false,
+                    image_generation: false,
+                    reference_images: false,
+                    file_upload: false,
+                    conversation_resume: false,
+                    usage_reporting: false,
+                },
+            }
+        }
+
+        async fn complete(
+            &self,
+            _request: ChatCompletionRequest,
+        ) -> Result<ProviderReply, WebGateError> {
+            Ok(ProviderReply {
+                text: format!("reply from {}", self.id),
+                conversation_id: None,
+                upstream_message_id: None,
+                usage: None,
+            })
+        }
+    }
+
+    #[test]
+    fn registry_registers_enabled_only() {
+        let registry = ProviderRegistry::new();
+        registry.register(Arc::new(FakeProvider {
+            id: "enabled".to_string(),
+            enabled: true,
+        }));
+        registry.register(Arc::new(FakeProvider {
+            id: "disabled".to_string(),
+            enabled: false,
+        }));
+        assert!(registry.get("enabled").is_some());
+        assert!(registry.get("disabled").is_none());
+        assert_eq!(registry.list().len(), 1);
+    }
+
+    #[test]
+    fn registry_finds_provider_for_model() {
+        let registry = ProviderRegistry::new();
+        registry.register(Arc::new(FakeProvider {
+            id: "openai".to_string(),
+            enabled: true,
+        }));
+        assert!(registry.find_for_model("openai:gpt-4").is_some());
+        assert!(registry.find_for_model("unknown:model").is_none());
+    }
 }

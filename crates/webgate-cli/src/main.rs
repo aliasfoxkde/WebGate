@@ -5,7 +5,11 @@ use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Parser)]
-#[command(name = "webgate", version, about = "Self-hosted web AI gateway and research runtime")]
+#[command(
+    name = "webgate",
+    version,
+    about = "Self-hosted web AI gateway and research runtime"
+)]
 struct Args {
     #[command(subcommand)]
     command: Command,
@@ -41,7 +45,9 @@ async fn main() -> Result<()> {
         }
         Command::Doctor => {
             println!("WebGate scaffold: Rust executable is available.");
-            println!("Browser, provider, connector, and crawler integrations are not configured yet.");
+            println!(
+                "Browser, provider, connector, and crawler integrations are not configured yet."
+            );
         }
     }
 

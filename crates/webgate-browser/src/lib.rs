@@ -46,9 +46,6 @@ pub struct BrowserSessionRequest {
 #[async_trait]
 pub trait BrowserBackend: Send + Sync {
     async fn descriptor(&self) -> Result<BrowserDescriptor, WebGateError>;
-    async fn open_session(
-        &self,
-        request: BrowserSessionRequest,
-    ) -> Result<String, WebGateError>;
+    async fn open_session(&self, request: BrowserSessionRequest) -> Result<String, WebGateError>;
     async fn close_session(&self, session_id: &str) -> Result<(), WebGateError>;
 }
