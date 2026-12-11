@@ -8,6 +8,7 @@ members = [
   "crates/webgate-runtime",
   "crates/webgate-api",
   "crates/webgate-cli",
+  "crates/webgate-mcp",
 ]
 default-members = ["crates/webgate-cli"]
 
@@ -29,6 +30,9 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 url = { version = "2", features = ["serde"] }
 uuid = { version = "1", features = ["v4", "serde"] }
+sha2 = "0.10"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+quick-xml = "0.37"
 
 [profile.release]
 opt-level = 3

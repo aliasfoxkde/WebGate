@@ -1,0 +1,31 @@
+# WebGate deployment example.
+#
+# The WebGate service binds loopback on the host by default. Put it behind a
+# trusted reverse proxy with TLS and bearer authentication before exposing it
+# to a LAN/VPN. Never commit WEBGATE_API_TOKEN; supply it via a secret manager.
+
+services:
+  webgate:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    ports:
+      - "127.0.0.1:8787:8787"
+    environment:
+      WEBGATE_HOST: "0.0.0.0"
+      WEBGATE_PORT: "8787"
+      WEBGATE_API_TOKEN: "${WEBGATE_API_TOKEN:-}"
+    volumes:
+      - webgate-data:/data
+    restart: unless-stopped
+
+  # Optional Crawl4AI sidecar for deep crawling/extraction. WebGate reaches it
+  # over loopback only; never expose it directly. Enable when configured.
+  # crawl4ai:
+  #   image: crawl4ai:latest  # build/pull per docs/crawl4ai-integration.md
+  #   ports:
+  #     - "127.0.0.1:11235:11235"
+  #   restart: unless-stopped
+
+volumes:
+  webgate-data:

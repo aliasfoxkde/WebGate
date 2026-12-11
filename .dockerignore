@@ -1,0 +1,12 @@
+target
+.git
+.github
+deploy
+docs
+tasks
+planning
+research
+instructions
+config
+*.md
+.env.example
