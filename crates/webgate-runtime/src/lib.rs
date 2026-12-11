@@ -3,9 +3,13 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::{Semaphore, oneshot};
+use tokio::sync::{Semaphore, SemaphorePermit, oneshot};
 use tokio::task::JoinHandle;
 use webgate_core::{Job, JobKind, WebGateError};
+
+pub mod orchestrator;
+
+pub use orchestrator::WebGateRuntime;
 
 #[derive(Clone)]
 pub struct RuntimeLimits {
@@ -42,6 +46,22 @@ pub struct Scheduler {
 impl Scheduler {
     pub fn new(limits: RuntimeLimits, timeout: Duration) -> Self {
         Self { limits, timeout }
+    }
+
+    /// Acquire a concurrency permit for the given job class. The returned
+    /// permit must be held for the duration of the operation.
+    pub async fn acquire(&self, kind: JobKind) -> Result<SemaphorePermit<'_>, WebGateError> {
+        let semaphore: &Arc<Semaphore> = match kind {
+            JobKind::ChatCompletion => &self.limits.max_chat_requests,
+            JobKind::Research | JobKind::Scrape | JobKind::Crawl | JobKind::Extract => {
+                &self.limits.max_research_jobs
+            }
+            JobKind::ImageGeneration => &self.limits.max_browser_sessions,
+        };
+        semaphore
+            .acquire()
+            .await
+            .map_err(|e| WebGateError::Upstream(format!("scheduler permit closed: {e}")))
     }
 
     /// Submit a job for execution. The returned `ScheduledJob` can be canceled or awaited.

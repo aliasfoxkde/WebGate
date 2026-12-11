@@ -9,9 +9,13 @@ rust-version.workspace = true
 tokio.workspace = true
 webgate-core = { path = "../webgate-core" }
 serde_json.workspace = true
+url.workspace = true
 uuid.workspace = true
 webgate-browser = { path = "../webgate-browser" }
 webgate-providers = { path = "../webgate-providers" }
 webgate-connectors = { path = "../webgate-connectors" }
 parking_lot = "0.12"
 chrono = { version = "0.4", features = ["serde"] }
+
+[dev-dependencies]
+async-trait.workspace = true
