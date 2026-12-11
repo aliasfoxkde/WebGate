@@ -20,6 +20,8 @@ pub enum WebGateError {
     InvalidRequest(String),
     #[error("upstream error: {0}")]
     Upstream(String),
+    #[error("internal error: {0}")]
+    Internal(String),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -58,6 +60,46 @@ pub struct ModelListResponse {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Usage {
+    pub prompt_tokens: u32,
+    pub completion_tokens: u32,
+    pub total_tokens: u32,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ChatCompletionChoice {
+    pub index: u32,
+    pub message: ChatMessage,
+    pub finish_reason: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ChatCompletionResponse {
+    pub id: String,
+    pub object: String,
+    pub created: u64,
+    pub model: String,
+    pub choices: Vec<ChatCompletionChoice>,
+    pub usage: Option<Usage>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ChatCompletionChunkChoice {
+    pub index: u32,
+    pub delta: ChatMessage,
+    pub finish_reason: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ChatCompletionChunk {
+    pub id: String,
+    pub object: String,
+    pub created: u64,
+    pub model: String,
+    pub choices: Vec<ChatCompletionChunkChoice>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct OpenAiError {
     pub message: String,
     #[serde(rename = "type")]
@@ -81,4 +123,206 @@ pub enum OperationState {
     Failed,
     Canceled,
     CompletionUnknown,
+}
+
+/// Unique identifier for a request, job, or operation.
+pub type Id = uuid::Uuid;
+
+/// Capability flags a provider or connector can declare.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Capabilities {
+    pub chat: bool,
+    pub streaming: bool,
+    pub search: bool,
+    pub fetch: bool,
+    pub crawl: bool,
+    pub extract: bool,
+    pub image_generation: bool,
+    pub reference_images: bool,
+    pub file_upload: bool,
+    pub file_download: bool,
+    pub conversation_resume: bool,
+    pub usage_reporting: bool,
+}
+
+/// Normalized evidence record from a source connector or retrieval backend.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Evidence {
+    pub evidence_id: Id,
+    pub source_id: String,
+    pub connector_id: String,
+    pub canonical_url: String,
+    pub title: Option<String>,
+    pub author: Option<String>,
+    pub published_at: Option<String>,
+    pub retrieved_at: String,
+    pub content_type: Option<String>,
+    pub markdown: Option<String>,
+    pub content_hash: Option<String>,
+    pub citations: Vec<Citation>,
+    pub metadata: Value,
+}
+
+/// A citation extracted from or associated with evidence.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Citation {
+    pub citation_id: Id,
+    pub url: String,
+    pub title: Option<String>,
+    pub snippet: Option<String>,
+    pub locator: Option<String>,
+}
+
+/// An artifact produced by a browser, crawler, or provider operation.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Artifact {
+    pub artifact_id: Id,
+    pub job_id: Id,
+    pub kind: ArtifactKind,
+    pub path: String,
+    pub content_type: Option<String>,
+    pub size_bytes: Option<u64>,
+    pub sha256: Option<String>,
+    pub created_at: String,
+    pub metadata: Value,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArtifactKind {
+    Screenshot,
+    Pdf,
+    Html,
+    Markdown,
+    RawPage,
+    Image,
+    Audio,
+    Video,
+    Other,
+}
+
+/// A durable job tracked by the runtime.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Job {
+    pub job_id: Id,
+    pub kind: JobKind,
+    pub state: OperationState,
+    pub created_at: String,
+    pub updated_at: String,
+    pub correlation_id: Option<String>,
+    pub request: Value,
+    pub result: Option<Value>,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobKind {
+    ChatCompletion,
+    Research,
+    Scrape,
+    Crawl,
+    Extract,
+    ImageGeneration,
+}
+
+/// A browser or provider session identity.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Session {
+    pub session_id: Id,
+    pub owner: String,
+    pub profile_key: Option<String>,
+    pub created_at: String,
+    pub expires_at: Option<String>,
+    pub metadata: Value,
+}
+
+/// Outcome of an operation, including remote submission safety.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct OperationOutcome {
+    pub state: OperationState,
+    pub remote_submitted: bool,
+    pub retry_safe: bool,
+    pub message: Option<String>,
+}
+
+impl OperationOutcome {
+    pub fn completed(message: impl Into<String>) -> Self {
+        Self {
+            state: OperationState::Completed,
+            remote_submitted: true,
+            retry_safe: false,
+            message: Some(message.into()),
+        }
+    }
+
+    pub fn failed_before_submit(message: impl Into<String>) -> Self {
+        Self {
+            state: OperationState::FailedBeforeSubmit,
+            remote_submitted: false,
+            retry_safe: true,
+            message: Some(message.into()),
+        }
+    }
+
+    pub fn completion_unknown(message: impl Into<String>) -> Self {
+        Self {
+            state: OperationState::CompletionUnknown,
+            remote_submitted: true,
+            retry_safe: false,
+            message: Some(message.into()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn operation_state_serializes_snake_case() {
+        let state = OperationState::FailedBeforeSubmit;
+        let json = serde_json::to_string(&state).unwrap();
+        assert_eq!(json, "\"failed_before_submit\"");
+        let parsed: OperationState = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, state);
+    }
+
+    #[test]
+    fn evidence_roundtrips() {
+        let evidence = Evidence {
+            evidence_id: uuid::Uuid::new_v4(),
+            source_id: "src-1".to_string(),
+            connector_id: "conn-1".to_string(),
+            canonical_url: "https://example.com".to_string(),
+            title: Some("Example".to_string()),
+            author: None,
+            published_at: Some("2026-01-01T00:00:00Z".to_string()),
+            retrieved_at: "2026-01-02T00:00:00Z".to_string(),
+            content_type: Some("text/html".to_string()),
+            markdown: Some("# Example".to_string()),
+            content_hash: Some("abc123".to_string()),
+            citations: vec![],
+            metadata: serde_json::json!({"key": "value"}),
+        };
+        let json = serde_json::to_string(&evidence).unwrap();
+        let parsed: Evidence = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.evidence_id, evidence.evidence_id);
+        assert_eq!(parsed.canonical_url, "https://example.com");
+    }
+
+    #[test]
+    fn outcome_retry_safety() {
+        let ok = OperationOutcome::completed("done");
+        assert!(ok.remote_submitted);
+        assert!(!ok.retry_safe);
+
+        let fail = OperationOutcome::failed_before_submit("bad request");
+        assert!(!fail.remote_submitted);
+        assert!(fail.retry_safe);
+
+        let unknown = OperationOutcome::completion_unknown("timeout");
+        assert!(unknown.remote_submitted);
+        assert!(!unknown.retry_safe);
+    }
 }
