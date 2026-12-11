@@ -1,8 +1,14 @@
 use anyhow::Result;
 use axum::serve;
 use clap::{Parser, Subcommand};
+use std::time::Duration;
 use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
+use webgate_api::ApiConfig;
+use webgate_connectors::ConnectorRegistry;
+use webgate_core::policy::EgressPolicy;
+use webgate_providers::ProviderRegistry;
+use webgate_runtime::{RuntimeLimits, Scheduler, WebGateRuntime};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -24,8 +30,55 @@ enum Command {
         #[arg(long, env = "WEBGATE_PORT", default_value_t = 8787)]
         port: u16,
     },
+    /// Run the MCP server over stdio.
+    Mcp,
     /// Print a short diagnostic summary.
     Doctor,
+}
+
+/// Build the shared runtime. Provider and connector adapters are registered as
+/// they are configured; until then the registries are empty and chat/research
+/// return provider-not-configured rather than fabricated results.
+fn build_runtime() -> WebGateRuntime {
+    let providers = ProviderRegistry::new();
+    let connectors = ConnectorRegistry::new();
+    let scheduler = Scheduler::new(
+        RuntimeLimits::new(
+            std::env::var("WEBGATE_MAX_CHAT")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(8),
+            std::env::var("WEBGATE_MAX_RESEARCH")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(8),
+            std::env::var("WEBGATE_MAX_BROWSER")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(4),
+        ),
+        Duration::from_secs(120),
+    );
+    WebGateRuntime::new(providers, connectors, scheduler)
+}
+
+fn api_config() -> ApiConfig {
+    ApiConfig {
+        auth_token: std::env::var("WEBGATE_API_TOKEN")
+            .ok()
+            .filter(|t| !t.is_empty()),
+        egress: EgressPolicy::default(),
+    }
+}
+
+fn mcp_config() -> webgate_mcp::McpConfig {
+    webgate_mcp::McpConfig {
+        allow_provider_submission: std::env::var("WEBGATE_MCP_ALLOW_SUBMISSION")
+            .ok()
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false),
+        egress: EgressPolicy::default(),
+    }
 }
 
 #[tokio::main]
@@ -38,16 +91,25 @@ async fn main() -> Result<()> {
 
     match Args::parse().command {
         Command::Serve { host, port } => {
+            let runtime = build_runtime();
+            let config = api_config();
             let address = format!("{host}:{port}");
             let listener = TcpListener::bind(&address).await?;
-            tracing::info!(%address, "WebGate API listening");
-            serve(listener, webgate_api::router()).await?;
+            tracing::info!(%address, auth = config.auth_token.is_some(), "WebGate API listening");
+            serve(listener, webgate_api::router(runtime, config)).await?;
+        }
+        Command::Mcp => {
+            let runtime = build_runtime();
+            let config = mcp_config();
+            let server = webgate_mcp::McpServer::new(runtime, config);
+            webgate_mcp::run_stdio(server).await?;
         }
         Command::Doctor => {
             println!("WebGate scaffold: Rust executable is available.");
             println!(
                 "Browser, provider, connector, and crawler integrations are not configured yet."
             );
+            println!("Set WEBGATE_API_TOKEN to require bearer authentication on /v1 routes.");
         }
     }
 

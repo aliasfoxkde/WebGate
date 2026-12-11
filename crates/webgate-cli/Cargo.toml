@@ -17,3 +17,8 @@ tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 webgate-api = { path = "../webgate-api" }
+webgate-mcp = { path = "../webgate-mcp" }
+webgate-connectors = { path = "../webgate-connectors" }
+webgate-core = { path = "../webgate-core" }
+webgate-providers = { path = "../webgate-providers" }
+webgate-runtime = { path = "../webgate-runtime" }
