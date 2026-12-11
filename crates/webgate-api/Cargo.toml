@@ -9,9 +9,12 @@ rust-version.workspace = true
 axum.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-tower = { version = "0.5", features = ["util"] }
+url.workspace = true
 webgate-core = { path = "../webgate-core" }
+webgate-runtime = { path = "../webgate-runtime" }
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+webgate-connectors = { path = "../webgate-connectors" }
+webgate-providers = { path = "../webgate-providers" }
