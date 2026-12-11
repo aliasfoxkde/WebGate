@@ -113,14 +113,22 @@ async fn chat_completions(
         return resp;
     }
     let model = request.model.clone();
+    tracing::debug!(model = %model, stream = request.stream, "chat completion request");
     if request.stream {
         return match state.runtime.chat_stream(request).await {
-            Ok(chunks) => sse_response(&chunks),
-            Err(e) => error_response(&e),
+            Ok(chunks) => {
+                tracing::debug!(model = %model, "chat stream completed");
+                sse_response(&chunks)
+            }
+            Err(e) => {
+                tracing::warn!(model = %model, error = %e, "chat stream failed");
+                error_response(&e)
+            }
         };
     }
     match state.runtime.chat(request).await {
         Ok(reply) => {
+            tracing::debug!(model = %model, "chat completion completed");
             let body = serde_json::json!({
                 "id": format!("chatcmpl-{}", now_unix_secs()),
                 "object": "chat.completion",
@@ -135,7 +143,10 @@ async fn chat_completions(
             });
             Json(body).into_response()
         }
-        Err(e) => error_response(&e),
+        Err(e) => {
+            tracing::warn!(model = %model, error = %e, "chat completion failed");
+            error_response(&e)
+        }
     }
 }
 
@@ -148,13 +159,20 @@ async fn research(
         return resp;
     }
     let limit = req.limit.unwrap_or(10);
+    tracing::debug!(connector = %req.connector, query = %req.query, limit = limit, "research request");
     match state
         .runtime
         .research(&req.connector, &req.query, limit)
         .await
     {
-        Ok(records) => Json(serde_json::json!({ "evidence": records })).into_response(),
-        Err(e) => error_response(&e),
+        Ok(records) => {
+            tracing::debug!(connector = %req.connector, count = records.len(), "research completed");
+            Json(serde_json::json!({ "evidence": records })).into_response()
+        }
+        Err(e) => {
+            tracing::warn!(connector = %req.connector, error = %e, "research failed");
+            error_response(&e)
+        }
     }
 }
 
@@ -166,20 +184,29 @@ async fn fetch(
     if let Err(resp) = ensure_authorized(&headers, &state.config) {
         return resp;
     }
+    tracing::debug!(connector = %req.connector, url = %req.url, "fetch request");
     // SSRF guard: validate the URL against the egress policy before fetching.
     let resolver = SystemDnsResolver;
     if let Err(e) = validate_egress_url(&req.url, &state.config.egress, &resolver) {
+        tracing::warn!(connector = %req.connector, url = %req.url, error = %e, "fetch egress validation failed");
         return error_response(&e);
     }
     let url = match url::Url::parse(&req.url) {
         Ok(u) => u,
         Err(e) => {
+            tracing::warn!(connector = %req.connector, url = %req.url, error = %e, "fetch invalid url");
             return error_response(&WebGateError::InvalidRequest(format!("invalid url: {e}")));
         }
     };
     match state.runtime.fetch_evidence(&req.connector, url).await {
-        Ok(record) => Json(serde_json::json!({ "evidence": record })).into_response(),
-        Err(e) => error_response(&e),
+        Ok(record) => {
+            tracing::debug!(connector = %req.connector, url = %req.url, "fetch completed");
+            Json(serde_json::json!({ "evidence": record })).into_response()
+        }
+        Err(e) => {
+            tracing::warn!(connector = %req.connector, url = %req.url, error = %e, "fetch failed");
+            error_response(&e)
+        }
     }
 }
 
@@ -191,20 +218,29 @@ async fn crawl(
     if let Err(resp) = ensure_authorized(&headers, &state.config) {
         return resp;
     }
+    tracing::debug!(url = %req.url, "crawl request");
     // SSRF guard: validate the URL against the egress policy before crawling.
     let resolver = SystemDnsResolver;
     if let Err(e) = validate_egress_url(&req.url, &state.config.egress, &resolver) {
+        tracing::warn!(url = %req.url, error = %e, "crawl egress validation failed");
         return error_response(&e);
     }
     let url = match url::Url::parse(&req.url) {
         Ok(u) => u,
         Err(e) => {
+            tracing::warn!(url = %req.url, error = %e, "crawl invalid url");
             return error_response(&WebGateError::InvalidRequest(format!("invalid url: {e}")));
         }
     };
     match state.runtime.crawl(url).await {
-        Ok(output) => Json(serde_json::json!({ "crawl": output })).into_response(),
-        Err(e) => error_response(&e),
+        Ok(output) => {
+            tracing::debug!(url = %req.url, success = output.success, "crawl completed");
+            Json(serde_json::json!({ "crawl": output })).into_response()
+        }
+        Err(e) => {
+            tracing::warn!(url = %req.url, error = %e, "crawl failed");
+            error_response(&e)
+        }
     }
 }
 

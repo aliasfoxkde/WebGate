@@ -1659,6 +1659,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "tower",
+ "tracing",
  "url",
  "webgate-connectors",
  "webgate-core",
