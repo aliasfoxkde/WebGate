@@ -1,8 +1,23 @@
-//! Browser-engine contracts. Concrete transports are implemented in later tasks.
+//! Browser-engine contracts and supervised transports.
+//!
+//! Browser and crawler engines are external runtimes. This crate defines the
+//! engine-agnostic contracts plus the `agent-browser` supervisor and the
+//! Lightpanda retrieval adapter, both driven through a typed subprocess seam so
+//! they can be tested with deterministic fake runners.
+
+use std::time::Duration;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use webgate_core::WebGateError;
+
+pub mod lightpanda;
+pub mod process;
+pub mod supervisor;
+
+pub use lightpanda::{FetchedPage, LightpandaConfig, LightpandaFetchAdapter};
+pub use process::{ProcessOutput, ProcessRequest, ProcessRunner, SystemProcessRunner};
+pub use supervisor::{AgentBrowserConfig, AgentBrowserSupervisor, PageSnapshot};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -43,9 +58,26 @@ pub struct BrowserSessionRequest {
     pub headless: bool,
 }
 
+/// Engine-agnostic browser session operations used by provider adapters and
+/// retrieval. Implementations translate these into engine-specific commands.
 #[async_trait]
 pub trait BrowserBackend: Send + Sync {
     async fn descriptor(&self) -> Result<BrowserDescriptor, WebGateError>;
     async fn open_session(&self, request: BrowserSessionRequest) -> Result<String, WebGateError>;
     async fn close_session(&self, session_id: &str) -> Result<(), WebGateError>;
+    async fn navigate(&self, session_id: &str, url: &str) -> Result<(), WebGateError>;
+    async fn snapshot(&self, session_id: &str) -> Result<PageSnapshot, WebGateError>;
+    async fn get_text(
+        &self,
+        session_id: &str,
+        selector: &str,
+    ) -> Result<Option<String>, WebGateError>;
+    async fn fill(&self, session_id: &str, selector: &str, text: &str) -> Result<(), WebGateError>;
+    async fn click(&self, session_id: &str, selector: &str) -> Result<(), WebGateError>;
+    async fn wait_for(
+        &self,
+        session_id: &str,
+        selector: &str,
+        timeout: Duration,
+    ) -> Result<(), WebGateError>;
 }
