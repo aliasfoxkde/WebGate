@@ -43,6 +43,10 @@ pub fn builtin_presets() -> Vec<WebChatConfig> {
             "Perplexity (web)",
             "https://www.perplexity.ai/",
         ),
+        base("deepseek", "DeepSeek (web)", "https://chat.deepseek.com/"),
+        base("grok", "Grok (web)", "https://grok.com/"),
+        base("kimi", "Kimi (web)", "https://kimi.moonshot.cn/"),
+        base("glm", "GLM (web)", "https://chatglm.cn/"),
     ]
 }
 
