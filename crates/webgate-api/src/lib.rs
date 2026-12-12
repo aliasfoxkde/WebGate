@@ -40,6 +40,7 @@ pub fn router(runtime: WebGateRuntime, config: ApiConfig) -> Router {
     let state = ApiState { runtime, config };
     Router::new()
         .route("/health", get(health))
+        .route("/metrics", get(metrics))
         .route("/v1/models", get(models))
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/research", post(research))
@@ -75,6 +76,15 @@ async fn health() -> Json<serde_json::Value> {
         "status": "ok",
         "service": "webgate",
         "phase": "scaffold"
+    }))
+}
+
+async fn metrics(State(state): State<ApiState>) -> Json<serde_json::Value> {
+    let providers = state.runtime.providers().list().len();
+    let connectors = state.runtime.connectors().list().len();
+    Json(serde_json::json!({
+        "providers": providers,
+        "connectors": connectors,
     }))
 }
 
