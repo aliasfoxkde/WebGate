@@ -274,6 +274,63 @@ pub async fn run_stdio(server: McpServer) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Run the MCP server over HTTP (Streamable HTTP transport).
+pub async fn run_http(server: McpServer, addr: std::net::SocketAddr, auth_token: Option<String>) -> anyhow::Result<()> {
+    use axum::{
+        Router,
+        extract::State,
+        http::{HeaderMap, StatusCode},
+        response::IntoResponse,
+        routing::post,
+        Json,
+    };
+
+    #[derive(Clone)]
+    struct HttpState {
+        server: McpServer,
+        auth_token: Option<String>,
+    }
+
+    async fn handle_mcp(
+        State(state): State<HttpState>,
+        headers: HeaderMap,
+        Json(msg): Json<Value>,
+    ) -> impl IntoResponse {
+        // Check authentication if configured.
+        if let Some(expected) = &state.auth_token {
+            let provided = headers
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.strip_prefix("Bearer "));
+            if provided != Some(expected.as_str()) {
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": Value::Null,
+                        "error": { "code": -32001, "message": "unauthorized" }
+                    })),
+                );
+            }
+        }
+
+        match state.server.handle(msg).await {
+            Some(response) => Json(response).into_response(),
+            None => StatusCode::NO_CONTENT.into_response(),
+        }
+    }
+
+    let state = HttpState { server, auth_token };
+    let app = Router::new()
+        .route("/", post(handle_mcp))
+        .with_state(state);
+
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    tracing::info!(%addr, "WebGate MCP HTTP server listening");
+    axum::serve(listener, app).await?;
+    Ok(())
+}
+
 fn tool(
     name: &str,
     description: &str,
