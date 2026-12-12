@@ -68,7 +68,9 @@ impl Scheduler {
             let permit = match semaphore.acquire().await {
                 Ok(p) => p,
                 Err(e) => {
-                    let _ = completion_tx.send(Err(WebGateError::Upstream(format!("scheduler permit closed: {e}"))));
+                    let _ = completion_tx.send(Err(WebGateError::Upstream(format!(
+                        "scheduler permit closed: {e}"
+                    ))));
                     return;
                 }
             };
@@ -161,13 +163,13 @@ impl JobStore {
     pub async fn save(&self, job: &Job) -> Result<(), WebGateError> {
         let json = serde_json::to_string_pretty(job)
             .map_err(|e| WebGateError::Internal(format!("serialize job: {e}")))?;
-        
+
         if let Some(parent) = self.path.parent() {
             tokio::fs::create_dir_all(parent)
                 .await
                 .map_err(|e| WebGateError::Internal(format!("create dir: {e}")))?;
         }
-        
+
         tokio::fs::write(&self.path, json)
             .await
             .map_err(|e| WebGateError::Internal(format!("write job: {e}")))
@@ -177,14 +179,14 @@ impl JobStore {
         if !self.path.exists() {
             return Ok(None);
         }
-        
+
         let json = tokio::fs::read_to_string(&self.path)
             .await
             .map_err(|e| WebGateError::Internal(format!("read job: {e}")))?;
-        
+
         let job: Job = serde_json::from_str(&json)
             .map_err(|e| WebGateError::Internal(format!("deserialize job: {e}")))?;
-        
+
         Ok(Some(job))
     }
 }
@@ -202,13 +204,13 @@ impl SessionStore {
     pub async fn save(&self, session: &webgate_core::Session) -> Result<(), WebGateError> {
         let json = serde_json::to_string_pretty(session)
             .map_err(|e| WebGateError::Internal(format!("serialize session: {e}")))?;
-        
+
         if let Some(parent) = self.path.parent() {
             tokio::fs::create_dir_all(parent)
                 .await
                 .map_err(|e| WebGateError::Internal(format!("create dir: {e}")))?;
         }
-        
+
         tokio::fs::write(&self.path, json)
             .await
             .map_err(|e| WebGateError::Internal(format!("write session: {e}")))
@@ -218,14 +220,14 @@ impl SessionStore {
         if !self.path.exists() {
             return Ok(None);
         }
-        
+
         let json = tokio::fs::read_to_string(&self.path)
             .await
             .map_err(|e| WebGateError::Internal(format!("read session: {e}")))?;
-        
+
         let session: webgate_core::Session = serde_json::from_str(&json)
             .map_err(|e| WebGateError::Internal(format!("deserialize session: {e}")))?;
-        
+
         Ok(Some(session))
     }
 }
@@ -241,7 +243,10 @@ impl RecoveryManager {
 
     /// Determines if an operation requires manual intervention due to uncertain completion.
     pub fn requires_manual_review(outcome: &webgate_core::OperationOutcome) -> bool {
-        matches!(outcome.state, webgate_core::OperationState::CompletionUnknown)
+        matches!(
+            outcome.state,
+            webgate_core::OperationState::CompletionUnknown
+        )
     }
 
     /// Classifies the recovery action for an operation outcome.
@@ -356,10 +361,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("job.json");
         let store = JobStore::new(path.clone());
-        
+
         let job = test_job(JobKind::ChatCompletion);
         store.save(&job).await.unwrap();
-        
+
         let loaded = store.load().await.unwrap();
         assert!(loaded.is_some());
         let loaded = loaded.unwrap();
@@ -372,7 +377,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("session.json");
         let store = SessionStore::new(path.clone());
-        
+
         let session = webgate_core::Session {
             session_id: uuid::Uuid::new_v4(),
             owner: "test-owner".to_string(),
@@ -381,9 +386,9 @@ mod tests {
             expires_at: None,
             metadata: serde_json::json!({}),
         };
-        
+
         store.save(&session).await.unwrap();
-        
+
         let loaded = store.load().await.unwrap();
         assert!(loaded.is_some());
         let loaded = loaded.unwrap();
@@ -396,7 +401,10 @@ mod tests {
         let outcome = webgate_core::OperationOutcome::failed_before_submit("test");
         assert!(RecoveryManager::can_retry(&outcome));
         assert!(!RecoveryManager::requires_manual_review(&outcome));
-        assert_eq!(RecoveryManager::recovery_action(&outcome), RecoveryAction::Retry);
+        assert_eq!(
+            RecoveryManager::recovery_action(&outcome),
+            RecoveryAction::Retry
+        );
     }
 
     #[test]
@@ -404,7 +412,10 @@ mod tests {
         let outcome = webgate_core::OperationOutcome::completion_unknown("test");
         assert!(!RecoveryManager::can_retry(&outcome));
         assert!(RecoveryManager::requires_manual_review(&outcome));
-        assert_eq!(RecoveryManager::recovery_action(&outcome), RecoveryAction::ManualReview);
+        assert_eq!(
+            RecoveryManager::recovery_action(&outcome),
+            RecoveryAction::ManualReview
+        );
     }
 
     #[test]
@@ -412,7 +423,10 @@ mod tests {
         let outcome = webgate_core::OperationOutcome::completed("test");
         assert!(!RecoveryManager::can_retry(&outcome));
         assert!(!RecoveryManager::requires_manual_review(&outcome));
-        assert_eq!(RecoveryManager::recovery_action(&outcome), RecoveryAction::None);
+        assert_eq!(
+            RecoveryManager::recovery_action(&outcome),
+            RecoveryAction::None
+        );
     }
 }
 
@@ -472,14 +486,9 @@ impl ResearchOrchestrator {
         connector_id: String,
         url: url::Url,
     ) -> Result<EvidenceRecord, WebGateError> {
-        let connector = self
-            .connector_registry
-            .get(&connector_id)
-            .ok_or_else(|| {
-                WebGateError::BackendNotConfigured(format!(
-                    "connector {connector_id} not found"
-                ))
-            })?;
+        let connector = self.connector_registry.get(&connector_id).ok_or_else(|| {
+            WebGateError::BackendNotConfigured(format!("connector {connector_id} not found"))
+        })?;
 
         connector.fetch(url).await
     }
@@ -503,7 +512,8 @@ impl ResearchOrchestrator {
         records
             .into_iter()
             .map(|record| Evidence {
-                evidence_id: uuid::Uuid::parse_str(&record.evidence_id).unwrap_or_else(|_| uuid::Uuid::new_v4()),
+                evidence_id: uuid::Uuid::parse_str(&record.evidence_id)
+                    .unwrap_or_else(|_| uuid::Uuid::new_v4()),
                 source_id: record.source_id.unwrap_or_default(),
                 connector_id: record.connector_id,
                 canonical_url: record.canonical_url.to_string(),

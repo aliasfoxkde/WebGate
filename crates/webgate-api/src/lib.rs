@@ -11,7 +11,7 @@ use axum::{
 };
 use futures::stream;
 use webgate_core::{
-    ChatCompletionChunk, ChatCompletionChunkChoice, ChatCompletionChoice, ChatCompletionRequest,
+    ChatCompletionChoice, ChatCompletionChunk, ChatCompletionChunkChoice, ChatCompletionRequest,
     ChatCompletionResponse, ChatMessage, ModelListResponse, Usage,
 };
 
@@ -57,23 +57,25 @@ async fn chat_completions(
     if request.stream {
         // Streaming response using SSE
         let stream = stream::iter(vec![
-            Ok::<_, std::convert::Infallible>(Event::default().data(
-                serde_json::to_string(&ChatCompletionChunk {
-                    id: completion_id.clone(),
-                    object: "chat.completion.chunk".to_string(),
-                    created,
-                    model: request.model.clone(),
-                    choices: vec![ChatCompletionChunkChoice {
-                        index: 0,
-                        delta: ChatMessage {
-                            role: "assistant".to_string(),
-                            content: serde_json::json!("Streaming not yet implemented"),
-                        },
-                        finish_reason: Some("stop".to_string()),
-                    }],
-                })
-                .unwrap(),
-            )),
+            Ok::<_, std::convert::Infallible>(
+                Event::default().data(
+                    serde_json::to_string(&ChatCompletionChunk {
+                        id: completion_id.clone(),
+                        object: "chat.completion.chunk".to_string(),
+                        created,
+                        model: request.model.clone(),
+                        choices: vec![ChatCompletionChunkChoice {
+                            index: 0,
+                            delta: ChatMessage {
+                                role: "assistant".to_string(),
+                                content: serde_json::json!("Streaming not yet implemented"),
+                            },
+                            finish_reason: Some("stop".to_string()),
+                        }],
+                    })
+                    .unwrap(),
+                ),
+            ),
             Ok(Event::default().data("[DONE]")),
         ]);
 
@@ -89,7 +91,9 @@ async fn chat_completions(
                 index: 0,
                 message: ChatMessage {
                     role: "assistant".to_string(),
-                    content: serde_json::json!("Provider not configured. Register a provider adapter in WG-009."),
+                    content: serde_json::json!(
+                        "Provider not configured. Register a provider adapter in WG-009."
+                    ),
                 },
                 finish_reason: Some("stop".to_string()),
             }],
@@ -123,12 +127,12 @@ pub async fn auth_middleware(
             }
         }
     }
-    
+
     // Allow health endpoint without auth
     if request.uri().path() == "/health" {
         return Ok(next.run(request).await);
     }
-    
+
     Err(StatusCode::UNAUTHORIZED)
 }
 
@@ -140,7 +144,7 @@ pub fn validate_url_for_ssrf(url: &url::Url) -> Result<(), String> {
             if host == "localhost" || host == "127.0.0.1" || host == "::1" {
                 return Err("localhost URLs are not allowed".to_string());
             }
-            
+
             // Check for private IP ranges
             if let Ok(ip) = host.parse::<std::net::IpAddr>() {
                 match ip {
@@ -156,7 +160,7 @@ pub fn validate_url_for_ssrf(url: &url::Url) -> Result<(), String> {
                     }
                 }
             }
-            
+
             Ok(())
         }
         None => Err("invalid URL".to_string()),
@@ -251,9 +255,17 @@ mod tests {
         let res = app.oneshot(req).await.unwrap();
         assert_eq!(res.status(), StatusCode::OK);
         let bytes = to_bytes(res.into_body(), 1024).await.unwrap();
-        let response: webgate_core::ChatCompletionResponse = serde_json::from_slice(&bytes).unwrap();
+        let response: webgate_core::ChatCompletionResponse =
+            serde_json::from_slice(&bytes).unwrap();
         assert_eq!(response.model, "test-model");
         assert_eq!(response.choices.len(), 1);
-        assert!(response.choices[0].message.content.as_str().unwrap().contains("Provider not configured"));
+        assert!(
+            response.choices[0]
+                .message
+                .content
+                .as_str()
+                .unwrap()
+                .contains("Provider not configured")
+        );
     }
 }

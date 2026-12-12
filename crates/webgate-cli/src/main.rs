@@ -48,22 +48,22 @@ async fn main() -> Result<()> {
         Command::Mcp => {
             // MCP server over stdio
             use std::io::{self, BufRead, Write};
-            
+
             let stdin = io::stdin();
             let stdout = io::stdout();
             let mut stdout = stdout.lock();
-            
+
             for line in stdin.lock().lines() {
                 let line = line?;
                 if line.trim().is_empty() {
                     continue;
                 }
-                
+
                 // Parse JSON-RPC request
                 let request: serde_json::Value = serde_json::from_str(&line)?;
-                
+
                 let response = handle_mcp_request(request).await?;
-                
+
                 // Write response
                 serde_json::to_writer(&mut stdout, &response)?;
                 stdout.write_all(b"\n")?;
@@ -84,66 +84,60 @@ async fn main() -> Result<()> {
 async fn handle_mcp_request(request: serde_json::Value) -> Result<serde_json::Value> {
     let method = request["method"].as_str().unwrap_or("");
     let id = request["id"].clone();
-    
+
     match method {
-        "initialize" => {
-            Ok(serde_json::json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": {
-                    "protocolVersion": "2024-11-05",
-                    "capabilities": {
-                        "tools": {}
-                    },
-                    "serverInfo": {
-                        "name": "webgate",
-                        "version": env!("CARGO_PKG_VERSION")
-                    }
+        "initialize" => Ok(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {
+                    "tools": {}
+                },
+                "serverInfo": {
+                    "name": "webgate",
+                    "version": env!("CARGO_PKG_VERSION")
                 }
-            }))
-        }
-        "tools/list" => {
-            Ok(serde_json::json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": {
-                    "tools": [
-                        {
-                            "name": "search",
-                            "description": "Search across configured connectors",
-                            "inputSchema": {
-                                "type": "object",
-                                "properties": {
-                                    "query": {"type": "string"},
-                                    "limit": {"type": "number"}
-                                },
-                                "required": ["query"]
-                            }
-                        },
-                        {
-                            "name": "fetch",
-                            "description": "Fetch content from a URL",
-                            "inputSchema": {
-                                "type": "object",
-                                "properties": {
-                                    "url": {"type": "string"}
-                                },
-                                "required": ["url"]
-                            }
+            }
+        })),
+        "tools/list" => Ok(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "tools": [
+                    {
+                        "name": "search",
+                        "description": "Search across configured connectors",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "query": {"type": "string"},
+                                "limit": {"type": "number"}
+                            },
+                            "required": ["query"]
                         }
-                    ]
-                }
-            }))
-        }
-        _ => {
-            Ok(serde_json::json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "error": {
-                    "code": -32601,
-                    "message": "Method not found"
-                }
-            }))
-        }
+                    },
+                    {
+                        "name": "fetch",
+                        "description": "Fetch content from a URL",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "url": {"type": "string"}
+                            },
+                            "required": ["url"]
+                        }
+                    }
+                ]
+            }
+        })),
+        _ => Ok(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": {
+                "code": -32601,
+                "message": "Method not found"
+            }
+        })),
     }
 }

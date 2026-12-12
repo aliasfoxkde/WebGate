@@ -163,7 +163,11 @@ pub struct GenericWebChatAdapter {
 }
 
 impl GenericWebChatAdapter {
-    pub fn new(supervisor: AgentBrowserSupervisor, provider_id: String, display_name: String) -> Self {
+    pub fn new(
+        supervisor: AgentBrowserSupervisor,
+        provider_id: String,
+        display_name: String,
+    ) -> Self {
         Self {
             supervisor,
             provider_id,
@@ -191,7 +195,10 @@ impl ProviderAdapter for GenericWebChatAdapter {
         }
     }
 
-    async fn complete(&self, request: ChatCompletionRequest) -> Result<ProviderReply, WebGateError> {
+    async fn complete(
+        &self,
+        request: ChatCompletionRequest,
+    ) -> Result<ProviderReply, WebGateError> {
         // Create a session for this conversation
         let session_id = format!("chat-{}", uuid::Uuid::new_v4());
         let session_request = BrowserSessionRequest {
@@ -204,10 +211,14 @@ impl ProviderAdapter for GenericWebChatAdapter {
 
         // Navigate to the chat interface (placeholder URL)
         // In a real implementation, this would be provider-specific
-        self.supervisor.navigate(&session_id, "https://chat.example.com").await?;
+        self.supervisor
+            .navigate(&session_id, "https://chat.example.com")
+            .await?;
 
         // Extract the last user message
-        let last_message = request.messages.last()
+        let last_message = request
+            .messages
+            .last()
             .ok_or_else(|| WebGateError::InvalidRequest("no messages provided".to_string()))?;
 
         // Submit the message (placeholder implementation)
@@ -229,8 +240,8 @@ impl ProviderAdapter for GenericWebChatAdapter {
 #[cfg(test)]
 mod web_chat_tests {
     use super::*;
-    use webgate_browser::SupervisorConfig;
     use std::path::PathBuf;
+    use webgate_browser::SupervisorConfig;
 
     #[test]
     fn generic_adapter_descriptor() {

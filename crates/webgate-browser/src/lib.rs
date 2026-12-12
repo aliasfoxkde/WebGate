@@ -101,7 +101,7 @@ impl AgentBrowserSupervisor {
     pub async fn discover(&self) -> Result<BrowserDescriptor, WebGateError> {
         let binary = self.find_binary().await?;
         let version = self.check_version(&binary).await?;
-        
+
         Ok(BrowserDescriptor {
             engine: BrowserEngine::AgentBrowser,
             version: Some(version),
@@ -180,11 +180,9 @@ impl AgentBrowserSupervisor {
     /// Executes an agent-browser command with timeout and output limits.
     async fn execute_command(&self, args: &[&str]) -> Result<String, WebGateError> {
         let binary = self.find_binary().await?;
-        
+
         let mut cmd = Command::new(binary);
-        cmd.args(args)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
 
         let output = tokio::time::timeout(self.config.timeout, cmd.output())
             .await
@@ -208,9 +206,12 @@ impl AgentBrowserSupervisor {
     }
 
     /// Creates a new session.
-    pub async fn create_session(&self, request: BrowserSessionRequest) -> Result<String, WebGateError> {
+    pub async fn create_session(
+        &self,
+        request: BrowserSessionRequest,
+    ) -> Result<String, WebGateError> {
         let mut sessions = self.sessions.lock().await;
-        
+
         if sessions.contains_key(&request.session_id) {
             return Err(WebGateError::InvalidRequest(format!(
                 "session {} already exists",
@@ -244,7 +245,7 @@ impl AgentBrowserSupervisor {
     /// Closes a session.
     pub async fn close_session(&self, session_id: &str) -> Result<(), WebGateError> {
         let mut sessions = self.sessions.lock().await;
-        
+
         if !sessions.contains_key(session_id) {
             return Err(WebGateError::InvalidRequest(format!(
                 "session {} not found",
@@ -307,7 +308,7 @@ impl LightpandaAdapter {
     async fn discover(&self) -> Result<BrowserDescriptor, WebGateError> {
         let binary = self.find_binary().await?;
         let version = self.check_version(&binary).await?;
-        
+
         Ok(BrowserDescriptor {
             engine: BrowserEngine::Lightpanda,
             version: Some(version),
@@ -386,7 +387,7 @@ impl LightpandaAdapter {
     /// Fetches a URL using Lightpanda.
     pub async fn fetch(&self, url: &str) -> Result<String, WebGateError> {
         let binary = self.find_binary().await?;
-        
+
         let mut cmd = Command::new(binary);
         cmd.arg("--url")
             .arg(url)
@@ -454,7 +455,7 @@ mod tests {
             max_output_bytes: 1024,
         };
         let supervisor = AgentBrowserSupervisor::new(config);
-        
+
         let sessions = supervisor.sessions.lock().await;
         assert!(sessions.is_empty());
     }
@@ -475,14 +476,17 @@ mod tests {
             max_output_bytes: 1024,
         };
         let adapter = LightpandaAdapter::new(config);
-        
+
         let request = BrowserSessionRequest {
             session_id: "test".to_string(),
             profile_key: None,
             headless: true,
         };
-        
+
         let result = adapter.open_session(request).await;
-        assert!(matches!(result, Err(WebGateError::UnsupportedCapability(_))));
+        assert!(matches!(
+            result,
+            Err(WebGateError::UnsupportedCapability(_))
+        ));
     }
 }

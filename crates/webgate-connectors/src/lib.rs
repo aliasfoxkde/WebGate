@@ -151,8 +151,8 @@ mod tests {
     }
 }
 
-use std::time::Duration;
 use reqwest::{Client, RequestBuilder};
+use std::time::Duration;
 
 /// Configuration for the Crawl4AI sidecar adapter.
 #[derive(Clone, Debug)]
@@ -183,10 +183,12 @@ pub struct Crawl4AIAdapter {
 impl Crawl4AIAdapter {
     pub fn new(config: Crawl4AIConfig) -> Self {
         let client = if let Some(_endpoint) = &config.endpoint {
-            Some(Client::builder()
-                .timeout(config.timeout)
-                .build()
-                .expect("failed to build HTTP client"))
+            Some(
+                Client::builder()
+                    .timeout(config.timeout)
+                    .build()
+                    .expect("failed to build HTTP client"),
+            )
         } else {
             None
         };
@@ -222,15 +224,15 @@ impl Crawl4AIAdapter {
         let endpoint = self.config.endpoint.as_ref().unwrap();
         let scrape_url = format!("{}/scrape", endpoint);
 
-        let request = self.build_request(&scrape_url)?
-            .json(&serde_json::json!({
-                "url": url,
-                "formats": ["markdown"]
-            }));
+        let request = self.build_request(&scrape_url)?.json(&serde_json::json!({
+            "url": url,
+            "formats": ["markdown"]
+        }));
 
-        let response = request.send().await.map_err(|e| {
-            WebGateError::Upstream(format!("crawl4ai request failed: {e}"))
-        })?;
+        let response = request
+            .send()
+            .await
+            .map_err(|e| WebGateError::Upstream(format!("crawl4ai request failed: {e}")))?;
 
         if !response.status().is_success() {
             let status = response.status();
@@ -239,9 +241,10 @@ impl Crawl4AIAdapter {
             )));
         }
 
-        let bytes = response.bytes().await.map_err(|e| {
-            WebGateError::Upstream(format!("failed to read response: {e}"))
-        })?;
+        let bytes = response
+            .bytes()
+            .await
+            .map_err(|e| WebGateError::Upstream(format!("failed to read response: {e}")))?;
 
         if bytes.len() > self.config.max_response_bytes {
             return Err(WebGateError::Upstream(format!(
@@ -388,9 +391,11 @@ impl SourceConnector for GitHubConnector {
             request.limit.unwrap_or(10)
         );
 
-        let response = self.build_request(&search_url).send().await.map_err(|e| {
-            WebGateError::Upstream(format!("github search failed: {e}"))
-        })?;
+        let response = self
+            .build_request(&search_url)
+            .send()
+            .await
+            .map_err(|e| WebGateError::Upstream(format!("github search failed: {e}")))?;
 
         if !response.status().is_success() {
             let status = response.status();
@@ -399,9 +404,10 @@ impl SourceConnector for GitHubConnector {
             )));
         }
 
-        let json: serde_json::Value = response.json().await.map_err(|e| {
-            WebGateError::Upstream(format!("invalid github response: {e}"))
-        })?;
+        let json: serde_json::Value = response
+            .json()
+            .await
+            .map_err(|e| WebGateError::Upstream(format!("invalid github response: {e}")))?;
 
         let mut records = Vec::new();
         if let Some(items) = json["items"].as_array() {
@@ -433,10 +439,12 @@ impl SourceConnector for GitHubConnector {
     async fn fetch(&self, url: Url) -> Result<EvidenceRecord, WebGateError> {
         // For GitHub, we can fetch repository metadata
         let api_url = format!("https://api.github.com/repos{}", url.path());
-        
-        let response = self.build_request(&api_url).send().await.map_err(|e| {
-            WebGateError::Upstream(format!("github fetch failed: {e}"))
-        })?;
+
+        let response = self
+            .build_request(&api_url)
+            .send()
+            .await
+            .map_err(|e| WebGateError::Upstream(format!("github fetch failed: {e}")))?;
 
         if !response.status().is_success() {
             let status = response.status();
@@ -445,9 +453,10 @@ impl SourceConnector for GitHubConnector {
             )));
         }
 
-        let json: serde_json::Value = response.json().await.map_err(|e| {
-            WebGateError::Upstream(format!("invalid github response: {e}"))
-        })?;
+        let json: serde_json::Value = response
+            .json()
+            .await
+            .map_err(|e| WebGateError::Upstream(format!("invalid github response: {e}")))?;
 
         Ok(EvidenceRecord {
             evidence_id: uuid::Uuid::new_v4().to_string(),
@@ -479,6 +488,12 @@ impl RSSConnector {
     }
 }
 
+impl Default for RSSConnector {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[async_trait]
 impl SourceConnector for RSSConnector {
     fn descriptor(&self) -> ConnectorDescriptor {
@@ -499,9 +514,12 @@ impl SourceConnector for RSSConnector {
     }
 
     async fn fetch(&self, url: Url) -> Result<EvidenceRecord, WebGateError> {
-        let response = self.client.get(url.as_str()).send().await.map_err(|e| {
-            WebGateError::Upstream(format!("rss fetch failed: {e}"))
-        })?;
+        let response = self
+            .client
+            .get(url.as_str())
+            .send()
+            .await
+            .map_err(|e| WebGateError::Upstream(format!("rss fetch failed: {e}")))?;
 
         if !response.status().is_success() {
             let status = response.status();
@@ -510,31 +528,20 @@ impl SourceConnector for RSSConnector {
             )));
         }
 
-        let content = response.text().await.map_err(|e| {
-            WebGateError::Upstream(format!("failed to read rss content: {e}"))
-        })?;
+        let content = response
+            .text()
+            .await
+            .map_err(|e| WebGateError::Upstream(format!("failed to read rss content: {e}")))?;
 
         // Simple RSS parsing - extract title and description
         // In a production implementation, this would use a proper RSS parser
-        let title = if let Some(start) = content.find("<title>") {
-            if let Some(end) = content[start..].find("</title>") {
-                Some(content[start + 7..start + end].to_string())
-            } else {
-                None
-            }
-        } else {
-            None
-        };
+        let title = content.find("<title>").and_then(|start| {
+            content[start..].find("</title>").map(|end| content[start + 7..start + end].to_string())
+        });
 
-        let description = if let Some(start) = content.find("<description>") {
-            if let Some(end) = content[start..].find("</description>") {
-                Some(content[start + 13..start + end].to_string())
-            } else {
-                None
-            }
-        } else {
-            None
-        };
+        let description = content.find("<description>").and_then(|start| {
+            content[start..].find("</description>").map(|end| content[start + 13..start + end].to_string())
+        });
 
         Ok(EvidenceRecord {
             evidence_id: uuid::Uuid::new_v4().to_string(),
@@ -626,9 +633,11 @@ impl SourceConnector for RedditConnector {
             request.limit.unwrap_or(10)
         );
 
-        let response = self.build_request(&search_url).send().await.map_err(|e| {
-            WebGateError::Upstream(format!("reddit search failed: {e}"))
-        })?;
+        let response = self
+            .build_request(&search_url)
+            .send()
+            .await
+            .map_err(|e| WebGateError::Upstream(format!("reddit search failed: {e}")))?;
 
         if !response.status().is_success() {
             let status = response.status();
@@ -637,9 +646,10 @@ impl SourceConnector for RedditConnector {
             )));
         }
 
-        let json: serde_json::Value = response.json().await.map_err(|e| {
-            WebGateError::Upstream(format!("invalid reddit response: {e}"))
-        })?;
+        let json: serde_json::Value = response
+            .json()
+            .await
+            .map_err(|e| WebGateError::Upstream(format!("invalid reddit response: {e}")))?;
 
         let mut records = Vec::new();
         if let Some(children) = json["data"]["children"].as_array() {
@@ -676,10 +686,12 @@ impl SourceConnector for RedditConnector {
     async fn fetch(&self, url: Url) -> Result<EvidenceRecord, WebGateError> {
         // For Reddit, we can fetch post details
         let api_url = format!("{}.json", url);
-        
-        let response = self.build_request(&api_url).send().await.map_err(|e| {
-            WebGateError::Upstream(format!("reddit fetch failed: {e}"))
-        })?;
+
+        let response = self
+            .build_request(&api_url)
+            .send()
+            .await
+            .map_err(|e| WebGateError::Upstream(format!("reddit fetch failed: {e}")))?;
 
         if !response.status().is_success() {
             let status = response.status();
@@ -688,9 +700,10 @@ impl SourceConnector for RedditConnector {
             )));
         }
 
-        let json: serde_json::Value = response.json().await.map_err(|e| {
-            WebGateError::Upstream(format!("invalid reddit response: {e}"))
-        })?;
+        let json: serde_json::Value = response
+            .json()
+            .await
+            .map_err(|e| WebGateError::Upstream(format!("invalid reddit response: {e}")))?;
 
         // Reddit returns an array, take the first post
         let post = json[0]["data"]["children"][0]["data"].clone();
@@ -765,9 +778,11 @@ impl SourceConnector for XConnector {
             request.limit.unwrap_or(10)
         );
 
-        let response = self.build_request(&search_url).send().await.map_err(|e| {
-            WebGateError::Upstream(format!("x search failed: {e}"))
-        })?;
+        let response = self
+            .build_request(&search_url)
+            .send()
+            .await
+            .map_err(|e| WebGateError::Upstream(format!("x search failed: {e}")))?;
 
         if !response.status().is_success() {
             let status = response.status();
@@ -776,17 +791,17 @@ impl SourceConnector for XConnector {
             )));
         }
 
-        let json: serde_json::Value = response.json().await.map_err(|e| {
-            WebGateError::Upstream(format!("invalid x response: {e}"))
-        })?;
+        let json: serde_json::Value = response
+            .json()
+            .await
+            .map_err(|e| WebGateError::Upstream(format!("invalid x response: {e}")))?;
 
         let mut records = Vec::new();
         if let Some(tweets) = json["data"].as_array() {
             for tweet in tweets {
                 let tweet_id = tweet["id"].as_str().unwrap_or("");
-                let url = Url::parse(&format!("https://twitter.com/i/status/{tweet_id}")).map_err(|e| {
-                    WebGateError::InvalidRequest(format!("invalid x url: {e}"))
-                })?;
+                let url = Url::parse(&format!("https://twitter.com/i/status/{tweet_id}"))
+                    .map_err(|e| WebGateError::InvalidRequest(format!("invalid x url: {e}")))?;
 
                 records.push(EvidenceRecord {
                     evidence_id: uuid::Uuid::new_v4().to_string(),
@@ -816,15 +831,18 @@ impl SourceConnector for XConnector {
         }
 
         // Extract tweet ID from URL
-        let tweet_id = url.path_segments()
+        let tweet_id = url
+            .path_segments()
             .and_then(|mut segments| segments.next_back())
             .ok_or_else(|| WebGateError::InvalidRequest("invalid x url".to_string()))?;
 
         let api_url = format!("https://api.twitter.com/2/tweets/{tweet_id}");
 
-        let response = self.build_request(&api_url).send().await.map_err(|e| {
-            WebGateError::Upstream(format!("x fetch failed: {e}"))
-        })?;
+        let response = self
+            .build_request(&api_url)
+            .send()
+            .await
+            .map_err(|e| WebGateError::Upstream(format!("x fetch failed: {e}")))?;
 
         if !response.status().is_success() {
             let status = response.status();
@@ -833,9 +851,10 @@ impl SourceConnector for XConnector {
             )));
         }
 
-        let json: serde_json::Value = response.json().await.map_err(|e| {
-            WebGateError::Upstream(format!("invalid x response: {e}"))
-        })?;
+        let json: serde_json::Value = response
+            .json()
+            .await
+            .map_err(|e| WebGateError::Upstream(format!("invalid x response: {e}")))?;
 
         let tweet = &json["data"];
 
