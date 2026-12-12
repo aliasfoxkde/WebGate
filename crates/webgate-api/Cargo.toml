@@ -1,0 +1,21 @@
+[package]
+name = "webgate-api"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+axum.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tower = { version = "0.5", features = ["util"] }
+webgate-core = { path = "../webgate-core" }
+futures = "0.3"
+uuid = { workspace = true }
+url.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

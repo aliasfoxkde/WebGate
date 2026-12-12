@@ -1,0 +1,30 @@
+# Copy to config/webgate.toml. Never commit secrets or browser state.
+[server]
+host = "127.0.0.1"
+port = 8787
+request_timeout_seconds = 180
+max_request_bytes = 16777216
+
+[logging]
+level = "info"
+
+[browser]
+automation_command = "agent-browser"
+default_engine = "chromium"
+lightpanda_command = "lightpanda"
+headless = true
+session_root = "./data/browser-sessions"
+max_sessions = 4
+operation_timeout_seconds = 120
+
+[crawl4ai]
+enabled = false
+base_url = "http://127.0.0.1:11235"
+# Token is supplied by WEBGATE_CRAWL4AI_TOKEN.
+
+[connectors]
+enabled = ["web", "github", "rss"]
+
+[storage]
+database_url = "sqlite://./data/webgate.db"
+artifact_root = "./data/artifacts"
