@@ -14,7 +14,9 @@ services:
     environment:
       WEBGATE_HOST: "0.0.0.0"
       WEBGATE_PORT: "8787"
-      WEBGATE_API_TOKEN: "${WEBGATE_API_TOKEN:-}"
+      # The container binds 0.0.0.0, so the CLI refuses to start without a
+      # token. Fail the compose invocation instead of starting an open service.
+      WEBGATE_API_TOKEN: "${WEBGATE_API_TOKEN:?WEBGATE_API_TOKEN is required for the container bind}"
     volumes:
       - webgate-data:/data
     restart: unless-stopped

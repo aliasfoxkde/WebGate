@@ -11,7 +11,13 @@ RUN cargo build --release --workspace
 
 # Runtime stage: minimal image running as a non-root user.
 FROM debian:bookworm-slim AS runtime
-RUN useradd --system --create-home --uid 10001 webgate && mkdir -p /data
+# ca-certificates is required by every outbound HTTPS connector; the slim
+# image does not ship a trust store.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --system --create-home --uid 10001 webgate \
+    && mkdir -p /data
 WORKDIR /app
 COPY --from=builder /build/target/release/webgate /usr/local/bin/webgate
 USER webgate
