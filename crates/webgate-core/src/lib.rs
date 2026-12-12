@@ -24,6 +24,8 @@ pub enum WebGateError {
     InvalidRequest(String),
     #[error("upstream error: {0}")]
     Upstream(String),
+    #[error("storage error: {0}")]
+    Storage(String),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

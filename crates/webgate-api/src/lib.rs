@@ -6,8 +6,8 @@
 
 use axum::{
     Json, Router,
-    extract::State,
-    http::{HeaderMap, StatusCode},
+    extract::{Path, State},
+    http::{HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
@@ -15,8 +15,8 @@ use uuid::Uuid;
 use webgate_core::audit::{AuditEntry, AuditLog, OutcomeClass, redact_url};
 use webgate_core::policy::{EgressPolicy, SystemDnsResolver, validate_egress_url};
 use webgate_core::{
-    ChatCompletionChunk, ChatCompletionRequest, ModelListResponse, ModelObject, OpenAiError,
-    OpenAiErrorEnvelope, WebGateError,
+    ChatCompletionChunk, ChatCompletionRequest, Job, JobKind, ModelListResponse, ModelObject,
+    OpenAiError, OpenAiErrorEnvelope, OperationState, WebGateError,
 };
 use webgate_runtime::WebGateRuntime;
 
@@ -80,6 +80,7 @@ pub fn router(runtime: WebGateRuntime, config: ApiConfig) -> Router {
         .route("/v1/models", get(models))
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/research", post(research))
+        .route("/v1/jobs/{job_id}", get(job_status))
         .route("/v1/fetch", post(fetch))
         .route("/v1/crawl", post(crawl))
         .route("/v1/audit", get(audit_entries))
@@ -253,6 +254,24 @@ async fn research(
     }
     let limit = req.limit.unwrap_or(10);
     tracing::debug!(connector = %req.connector, query = %req.query, limit = limit, "research request");
+    // Every research call is tracked as a job, so its outcome survives the
+    // request and can be inspected (and, with WEBGATE_JOB_DIR, a restart).
+    let job = Job {
+        job_id: Uuid::new_v4(),
+        kind: JobKind::Research,
+        state: OperationState::Accepted,
+        created_at: chrono::Utc::now().to_rfc3339(),
+        updated_at: chrono::Utc::now().to_rfc3339(),
+        correlation_id: Some(request_id.clone()),
+        request: serde_json::json!({
+            "connector": req.connector.clone(),
+            "query": req.query.clone(),
+            "limit": limit,
+        }),
+        result: None,
+        error: None,
+    };
+    state.runtime.jobs().insert(job.clone());
     match state
         .runtime
         .research(&req.connector, &req.query, limit)
@@ -260,6 +279,10 @@ async fn research(
     {
         Ok(records) => {
             tracing::debug!(connector = %req.connector, count = records.len(), "research completed");
+            let _ = state.runtime.jobs().update_result(
+                job.job_id,
+                serde_json::json!({ "evidence": &records }),
+            );
             state.record_audit(
                 &request_id,
                 "research",
@@ -267,10 +290,11 @@ async fn research(
                 OutcomeClass::Success,
                 "allow",
             );
-            Json(serde_json::json!({ "evidence": records })).into_response()
+            Json(serde_json::json!({ "job_id": job.job_id, "evidence": records })).into_response()
         }
         Err(e) => {
             tracing::warn!(connector = %req.connector, error = %e, "research failed");
+            let _ = state.runtime.jobs().update_error(job.job_id, e.to_string());
             state.record_audit(
                 &request_id,
                 "research",
@@ -278,8 +302,37 @@ async fn research(
                 outcome_class(&e),
                 "allow",
             );
-            error_response(&e)
+            let mut response = error_response(&e);
+            if let Ok(value) = HeaderValue::from_str(&job.job_id.to_string()) {
+                response.headers_mut().insert("x-webgate-job-id", value);
+            }
+            response
         }
+    }
+}
+
+/// Read one tracked job. Jobs are the durable record of what a request did.
+async fn job_status(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Path(job_id): Path<Uuid>,
+) -> Response {
+    let request_id = Uuid::new_v4().to_string();
+    if let Err(resp) = ensure_authorized(&headers, &state.config) {
+        state.record_audit(
+            &request_id,
+            "job_status",
+            None,
+            OutcomeClass::PolicyDenied,
+            "deny: unauthorized",
+        );
+        return resp;
+    }
+    match state.runtime.jobs().get(job_id) {
+        Some(job) => Json(job).into_response(),
+        None => error_response(&WebGateError::InvalidRequest(format!(
+            "job not found: {job_id}"
+        ))),
     }
 }
 
@@ -698,6 +751,54 @@ mod tests {
             .unwrap();
         let res = app.oneshot(req).await.unwrap();
         assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn research_records_a_failed_job() {
+        let app = router(test_runtime(), test_config());
+        let req = Request::builder()
+            .method("POST")
+            .uri("/v1/research")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::to_vec(&serde_json::json!({
+                    "connector": "missing",
+                    "query": "anything"
+                }))
+                .unwrap(),
+            ))
+            .unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let job_id = res
+            .headers()
+            .get("x-webgate-job-id")
+            .expect("research records a job even on failure")
+            .to_str()
+            .unwrap()
+            .to_string();
+
+        let req = Request::builder()
+            .uri(format!("/v1/jobs/{job_id}"))
+            .body(Body::empty())
+            .unwrap();
+        let res = app.oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let bytes = to_bytes(res.into_body(), 64 * 1024).await.unwrap();
+        let job: webgate_core::Job = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(job.state, webgate_core::OperationState::Failed);
+        assert!(job.error.is_some());
+    }
+
+    #[tokio::test]
+    async fn job_status_rejects_unknown_job() {
+        let app = router(test_runtime(), test_config());
+        let req = Request::builder()
+            .uri(format!("/v1/jobs/{}", Uuid::new_v4()))
+            .body(Body::empty())
+            .unwrap();
+        let res = app.oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]

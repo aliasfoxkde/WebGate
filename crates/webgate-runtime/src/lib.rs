@@ -1,5 +1,6 @@
 //! Shared execution runtime. HTTP, CLI, and MCP facades must call this layer.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -169,10 +170,12 @@ use parking_lot::RwLock;
 use std::collections::HashMap;
 use webgate_core::{Id, OperationState, Session};
 
-/// In-memory job store for durable job tracking.
+/// Job store. In-memory by default; [`JobStore::open`] adds write-through
+/// persistence so completed jobs survive a restart.
 #[derive(Clone, Default)]
 pub struct JobStore {
     jobs: Arc<RwLock<HashMap<Id, Job>>>,
+    root: Option<Arc<PathBuf>>,
 }
 
 impl JobStore {
@@ -180,7 +183,87 @@ impl JobStore {
         Self::default()
     }
 
+    /// Open a durable store rooted at `root`: existing job documents are
+    /// loaded, and jobs left non-terminal by a previous process are reported
+    /// failed rather than as still running.
+    pub fn open(root: impl Into<PathBuf>) -> Result<Self, WebGateError> {
+        let root = root.into();
+        std::fs::create_dir_all(&root).map_err(|e| {
+            WebGateError::Storage(format!("create job store {}: {e}", root.display()))
+        })?;
+        let mut jobs = HashMap::new();
+        let entries = std::fs::read_dir(&root).map_err(|e| {
+            WebGateError::Storage(format!("read job store {}: {e}", root.display()))
+        })?;
+        for entry in entries {
+            let entry =
+                entry.map_err(|e| WebGateError::Storage(format!("read job entry: {e}")))?;
+            let path = entry.path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+                continue;
+            }
+            let bytes = std::fs::read(&path)
+                .map_err(|e| WebGateError::Storage(format!("read {}: {e}", path.display())))?;
+            let job: Job = serde_json::from_slice(&bytes)
+                .map_err(|e| WebGateError::Storage(format!("parse {}: {e}", path.display())))?;
+            jobs.insert(job.job_id, job);
+        }
+        let store = Self {
+            jobs: Arc::new(RwLock::new(jobs)),
+            root: Some(Arc::new(root)),
+        };
+        store.fail_interrupted();
+        Ok(store)
+    }
+
+    /// A job that was in flight when the process died can never complete;
+    /// report it failed instead of pretending it is still running.
+    fn fail_interrupted(&self) {
+        let interrupted: Vec<Id> = self
+            .jobs
+            .read()
+            .iter()
+            .filter(|(_, job)| {
+                matches!(
+                    job.state,
+                    OperationState::Accepted
+                        | OperationState::Submitted
+                        | OperationState::Streaming
+                )
+            })
+            .map(|(job_id, _)| *job_id)
+            .collect();
+        for job_id in interrupted {
+            let _ = self.update_error(
+                job_id,
+                "runtime restarted while the job was in flight".to_string(),
+            );
+        }
+    }
+
+    /// Write one job document atomically when the store is durable.
+    fn persist(&self, job: &Job) {
+        let Some(root) = &self.root else {
+            return;
+        };
+        let path = root.join(format!("{}.json", job.job_id));
+        let temp = root.join(format!("{}.json.tmp", job.job_id));
+        let encoded = match serde_json::to_vec_pretty(job) {
+            Ok(encoded) => encoded,
+            Err(error) => {
+                eprintln!("webgate: failed to encode job {}: {error}", job.job_id);
+                return;
+            }
+        };
+        if let Err(error) =
+            std::fs::write(&temp, encoded).and_then(|()| std::fs::rename(&temp, &path))
+        {
+            eprintln!("webgate: failed to persist job {}: {error}", job.job_id);
+        }
+    }
+
     pub fn insert(&self, job: Job) {
+        self.persist(&job);
         self.jobs.write().insert(job.job_id, job);
     }
 
@@ -189,34 +272,46 @@ impl JobStore {
     }
 
     pub fn update_state(&self, job_id: Id, state: OperationState) -> Result<(), WebGateError> {
-        let mut jobs = self.jobs.write();
-        let job = jobs
-            .get_mut(&job_id)
-            .ok_or_else(|| WebGateError::InvalidRequest(format!("job not found: {job_id}")))?;
-        job.state = state;
-        job.updated_at = chrono::Utc::now().to_rfc3339();
+        let snapshot = {
+            let mut jobs = self.jobs.write();
+            let job = jobs
+                .get_mut(&job_id)
+                .ok_or_else(|| WebGateError::InvalidRequest(format!("job not found: {job_id}")))?;
+            job.state = state;
+            job.updated_at = chrono::Utc::now().to_rfc3339();
+            job.clone()
+        };
+        self.persist(&snapshot);
         Ok(())
     }
 
     pub fn update_result(&self, job_id: Id, result: serde_json::Value) -> Result<(), WebGateError> {
-        let mut jobs = self.jobs.write();
-        let job = jobs
-            .get_mut(&job_id)
-            .ok_or_else(|| WebGateError::InvalidRequest(format!("job not found: {job_id}")))?;
-        job.result = Some(result);
-        job.state = OperationState::Completed;
-        job.updated_at = chrono::Utc::now().to_rfc3339();
+        let snapshot = {
+            let mut jobs = self.jobs.write();
+            let job = jobs
+                .get_mut(&job_id)
+                .ok_or_else(|| WebGateError::InvalidRequest(format!("job not found: {job_id}")))?;
+            job.result = Some(result);
+            job.state = OperationState::Completed;
+            job.updated_at = chrono::Utc::now().to_rfc3339();
+            job.clone()
+        };
+        self.persist(&snapshot);
         Ok(())
     }
 
     pub fn update_error(&self, job_id: Id, error: String) -> Result<(), WebGateError> {
-        let mut jobs = self.jobs.write();
-        let job = jobs
-            .get_mut(&job_id)
-            .ok_or_else(|| WebGateError::InvalidRequest(format!("job not found: {job_id}")))?;
-        job.error = Some(error);
-        job.state = OperationState::Failed;
-        job.updated_at = chrono::Utc::now().to_rfc3339();
+        let snapshot = {
+            let mut jobs = self.jobs.write();
+            let job = jobs
+                .get_mut(&job_id)
+                .ok_or_else(|| WebGateError::InvalidRequest(format!("job not found: {job_id}")))?;
+            job.error = Some(error);
+            job.state = OperationState::Failed;
+            job.updated_at = chrono::Utc::now().to_rfc3339();
+            job.clone()
+        };
+        self.persist(&snapshot);
         Ok(())
     }
 
@@ -406,6 +501,42 @@ mod tests {
         let updated = store.get(job_id).unwrap();
         assert_eq!(updated.state, OperationState::Failed);
         assert_eq!(updated.error, Some("test error".to_string()));
+    }
+
+    #[test]
+    fn job_store_persists_and_reloads() {
+        let root = std::env::temp_dir().join(format!("webgate-jobs-{}", uuid::Uuid::new_v4()));
+        let store = JobStore::open(&root).unwrap();
+        let job = test_job(JobKind::Research);
+        let job_id = job.job_id;
+        store.insert(job);
+        store
+            .update_result(job_id, serde_json::json!({"ok": true}))
+            .unwrap();
+        drop(store);
+
+        let reopened = JobStore::open(&root).unwrap();
+        let recovered = reopened.get(job_id).unwrap();
+        assert_eq!(recovered.state, OperationState::Completed);
+        assert_eq!(recovered.result, Some(serde_json::json!({"ok": true})));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn job_store_fails_in_flight_jobs_after_restart() {
+        let root = std::env::temp_dir().join(format!("webgate-jobs-{}", uuid::Uuid::new_v4()));
+        let store = JobStore::open(&root).unwrap();
+        let job = test_job(JobKind::Research);
+        let job_id = job.job_id;
+        store.insert(job);
+        store.update_state(job_id, OperationState::Submitted).unwrap();
+        drop(store);
+
+        let reopened = JobStore::open(&root).unwrap();
+        let recovered = reopened.get(job_id).unwrap();
+        assert_eq!(recovered.state, OperationState::Failed);
+        assert!(recovered.error.unwrap().contains("restarted"));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

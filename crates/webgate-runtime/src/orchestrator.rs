@@ -53,6 +53,12 @@ impl WebGateRuntime {
         &self.jobs
     }
 
+    /// Replace the default in-memory job store with a durable one.
+    pub fn with_job_store(mut self, jobs: JobStore) -> Self {
+        self.jobs = jobs;
+        self
+    }
+
     pub fn sessions(&self) -> &SessionStore {
         &self.sessions
     }
