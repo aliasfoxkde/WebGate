@@ -32,6 +32,13 @@ enum Command {
     },
     /// Run the MCP server over stdio.
     Mcp,
+    /// Run the MCP server over HTTP.
+    McpHttp {
+        #[arg(long, default_value = "127.0.0.1")]
+        host: String,
+        #[arg(long, default_value = "8788")]
+        port: u16,
+    },
     /// Print a short diagnostic summary.
     Doctor,
 }
@@ -103,6 +110,16 @@ async fn main() -> Result<()> {
             let config = mcp_config();
             let server = webgate_mcp::McpServer::new(runtime, config);
             webgate_mcp::run_stdio(server).await?;
+        }
+        Command::McpHttp { host, port } => {
+            let runtime = build_runtime();
+            let config = mcp_config();
+            let server = webgate_mcp::McpServer::new(runtime, config);
+            let addr = format!("{host}:{port}")
+                .parse()
+                .map_err(|e| anyhow::anyhow!("invalid address: {e}"))?;
+            let auth_token = std::env::var("WEBGATE_MCP_TOKEN").ok().filter(|t| !t.is_empty());
+            webgate_mcp::run_http(server, addr, auth_token).await?;
         }
         Command::Doctor => {
             println!("WebGate scaffold: Rust executable is available.");
