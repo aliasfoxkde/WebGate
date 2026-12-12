@@ -88,6 +88,49 @@ fn mcp_config() -> webgate_mcp::McpConfig {
     }
 }
 
+/// Print a configuration diagnostic. Never prints secret values.
+fn doctor() {
+    use webgate_core::audit::{redact_secret, redact_url};
+
+    let runtime = build_runtime();
+    let providers = runtime.providers().list();
+    let enabled = providers.iter().filter(|d| d.enabled).count();
+    println!("WebGate doctor");
+    println!(
+        "  providers: {} registered, {} enabled",
+        providers.len(),
+        enabled
+    );
+    println!(
+        "  connectors: {} registered",
+        runtime.connectors().list().len()
+    );
+
+    match std::env::var("WEBGATE_API_TOKEN") {
+        Ok(token) if !token.is_empty() => {
+            println!("  api auth: enabled (token {})", redact_secret(&token))
+        }
+        _ => {
+            println!("  api auth: DISABLED - set WEBGATE_API_TOKEN before exposing beyond loopback")
+        }
+    }
+    match std::env::var("WEBGATE_MCP_TOKEN") {
+        Ok(token) if !token.is_empty() => {
+            println!("  mcp-http auth: enabled (token {})", redact_secret(&token))
+        }
+        _ => println!("  mcp-http auth: DISABLED - set WEBGATE_MCP_TOKEN for non-loopback use"),
+    }
+    match std::env::var("WEBGATE_CRAWL4AI_URL") {
+        Ok(url) if !url.is_empty() => println!(
+            "  crawl4ai sidecar: {} (token {})",
+            redact_url(&url),
+            redact_secret(&std::env::var("WEBGATE_CRAWL4AI_TOKEN").unwrap_or_default()),
+        ),
+        _ => println!("  crawl4ai sidecar: disabled (set WEBGATE_CRAWL4AI_URL to enable)"),
+    }
+    println!("  egress policy: default (loopback, private, link-local, and metadata IPs blocked)");
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -118,16 +161,12 @@ async fn main() -> Result<()> {
             let addr = format!("{host}:{port}")
                 .parse()
                 .map_err(|e| anyhow::anyhow!("invalid address: {e}"))?;
-            let auth_token = std::env::var("WEBGATE_MCP_TOKEN").ok().filter(|t| !t.is_empty());
+            let auth_token = std::env::var("WEBGATE_MCP_TOKEN")
+                .ok()
+                .filter(|t| !t.is_empty());
             webgate_mcp::run_http(server, addr, auth_token).await?;
         }
-        Command::Doctor => {
-            println!("WebGate scaffold: Rust executable is available.");
-            println!(
-                "Browser, provider, connector, and crawler integrations are not configured yet."
-            );
-            println!("Set WEBGATE_API_TOKEN to require bearer authentication on /v1 routes.");
-        }
+        Command::Doctor => doctor(),
     }
 
     Ok(())

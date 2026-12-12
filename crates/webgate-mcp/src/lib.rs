@@ -5,6 +5,8 @@
 //! fetching is SSRF-validated. Retrieved evidence is untrusted data.
 
 use serde_json::{Value, json};
+use uuid::Uuid;
+use webgate_core::audit::{AuditEntry, AuditLog, OutcomeClass};
 use webgate_core::policy::{EgressPolicy, SystemDnsResolver, validate_egress_url};
 use webgate_core::{ChatCompletionRequest, ChatMessage, WebGateError};
 use webgate_runtime::WebGateRuntime;
@@ -27,11 +29,21 @@ pub struct McpConfig {
 pub struct McpServer {
     runtime: WebGateRuntime,
     config: McpConfig,
+    audit: AuditLog,
 }
 
 impl McpServer {
     pub fn new(runtime: WebGateRuntime, config: McpConfig) -> Self {
-        Self { runtime, config }
+        Self {
+            runtime,
+            config,
+            audit: AuditLog::new(1024),
+        }
+    }
+
+    /// Read-only view of the in-process audit log, for diagnostics and tests.
+    pub fn audit_entries(&self) -> Vec<AuditEntry> {
+        self.audit.entries()
     }
 
     /// Handle one JSON-RPC 2.0 message. Returns `None` for notifications
@@ -151,6 +163,7 @@ impl McpServer {
     }
 
     async fn tools_call(&self, params: &Value) -> Result<Value, (i64, String)> {
+        let request_id = Uuid::new_v4().to_string();
         let name = params
             .get("name")
             .and_then(|v| v.as_str())
@@ -168,6 +181,37 @@ impl McpServer {
                 "unknown tool: {other}"
             ))),
         };
+
+        let outcome = match &result {
+            Ok(_) => OutcomeClass::Success,
+            Err(WebGateError::PolicyDenied(_)) => OutcomeClass::PolicyDenied,
+            Err(WebGateError::CompletionUnknown(_)) => OutcomeClass::CompletionUnknown,
+            Err(_) => OutcomeClass::Failure,
+        };
+        let backend_id = match name {
+            "webgate.web.search" | "webgate.web.fetch" => {
+                arguments.get("connector").and_then(|v| v.as_str())
+            }
+            "webgate.crawl" => Some("crawl4ai"),
+            "webgate.providers.chat" => arguments.get("model").and_then(|v| v.as_str()),
+            _ => None,
+        };
+        let mut entry = AuditEntry::new(request_id, name).with_outcome(outcome);
+        if let Some(backend_id) = backend_id {
+            entry = entry.with_backend(backend_id);
+        }
+        if matches!(outcome, OutcomeClass::PolicyDenied) {
+            entry = entry.with_policy("deny: policy");
+        }
+        tracing::info!(
+            request_id = %entry.request_id,
+            operation = %entry.operation,
+            backend_id = entry.backend_id.as_deref().unwrap_or("-"),
+            outcome = ?entry.outcome,
+            policy = %entry.policy_decision,
+            "audit",
+        );
+        self.audit.record(entry);
 
         Ok(match result {
             Ok(text) => json!({
@@ -275,14 +319,17 @@ pub async fn run_stdio(server: McpServer) -> anyhow::Result<()> {
 }
 
 /// Run the MCP server over HTTP (Streamable HTTP transport).
-pub async fn run_http(server: McpServer, addr: std::net::SocketAddr, auth_token: Option<String>) -> anyhow::Result<()> {
+pub async fn run_http(
+    server: McpServer,
+    addr: std::net::SocketAddr,
+    auth_token: Option<String>,
+) -> anyhow::Result<()> {
     use axum::{
-        Router,
+        Json, Router,
         extract::State,
         http::{HeaderMap, StatusCode},
         response::IntoResponse,
         routing::post,
-        Json,
     };
 
     #[derive(Clone)]
@@ -322,9 +369,7 @@ pub async fn run_http(server: McpServer, addr: std::net::SocketAddr, auth_token:
     }
 
     let state = HttpState { server, auth_token };
-    let app = Router::new()
-        .route("/", post(handle_mcp))
-        .with_state(state);
+    let app = Router::new().route("/", post(handle_mcp)).with_state(state);
 
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!(%addr, "WebGate MCP HTTP server listening");
@@ -479,5 +524,29 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp["result"]["isError"], true);
+    }
+
+    #[tokio::test]
+    async fn denied_tool_call_is_audited() {
+        let server = McpServer::new(runtime(), McpConfig::default());
+        let resp = server
+            .handle(json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "webgate.providers.chat",
+                    "arguments": { "model": "fake", "messages": [] }
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(resp["result"]["isError"], true);
+        let entries = server.audit_entries();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].operation, "webgate.providers.chat");
+        assert_eq!(entries[0].outcome, OutcomeClass::PolicyDenied);
+        assert_eq!(entries[0].backend_id.as_deref(), Some("fake"));
+        assert_eq!(entries[0].policy_decision, "deny: policy");
     }
 }

@@ -119,9 +119,7 @@ impl WebGateRuntime {
         url: url::Url,
     ) -> Result<webgate_connectors::CrawlOutput, WebGateError> {
         let client = self.crawl4ai.as_ref().ok_or_else(|| {
-            WebGateError::BackendNotConfigured(
-                "Crawl4AI sidecar is not configured".to_string(),
-            )
+            WebGateError::BackendNotConfigured("Crawl4AI sidecar is not configured".to_string())
         })?;
         client.crawl(url.as_str()).await
     }

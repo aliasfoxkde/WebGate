@@ -11,6 +11,8 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
+use uuid::Uuid;
+use webgate_core::audit::{AuditEntry, AuditLog, OutcomeClass, redact_url};
 use webgate_core::policy::{EgressPolicy, SystemDnsResolver, validate_egress_url};
 use webgate_core::{
     ChatCompletionChunk, ChatCompletionRequest, ModelListResponse, ModelObject, OpenAiError,
@@ -33,11 +35,44 @@ pub struct ApiConfig {
 struct ApiState {
     runtime: WebGateRuntime,
     config: ApiConfig,
+    audit: AuditLog,
+}
+
+impl ApiState {
+    /// Record an audit entry and emit it as a redacted tracing event.
+    fn record_audit(
+        &self,
+        request_id: &str,
+        operation: &str,
+        backend_id: Option<&str>,
+        outcome: OutcomeClass,
+        policy_decision: &str,
+    ) {
+        let mut entry = AuditEntry::new(request_id, operation)
+            .with_outcome(outcome)
+            .with_policy(policy_decision);
+        if let Some(backend_id) = backend_id {
+            entry = entry.with_backend(backend_id);
+        }
+        tracing::info!(
+            request_id = %entry.request_id,
+            operation = %entry.operation,
+            backend_id = entry.backend_id.as_deref().unwrap_or("-"),
+            outcome = ?entry.outcome,
+            policy = %entry.policy_decision,
+            "audit",
+        );
+        self.audit.record(entry);
+    }
 }
 
 /// Build the HTTP router over the shared runtime.
 pub fn router(runtime: WebGateRuntime, config: ApiConfig) -> Router {
-    let state = ApiState { runtime, config };
+    let state = ApiState {
+        runtime,
+        config,
+        audit: AuditLog::new(1024),
+    };
     Router::new()
         .route("/health", get(health))
         .route("/metrics", get(metrics))
@@ -47,6 +82,7 @@ pub fn router(runtime: WebGateRuntime, config: ApiConfig) -> Router {
         .route("/v1/research", post(research))
         .route("/v1/fetch", post(fetch))
         .route("/v1/crawl", post(crawl))
+        .route("/v1/audit", get(audit_entries))
         .with_state(state)
 }
 
@@ -100,7 +136,15 @@ async fn readiness(State(state): State<ApiState>) -> Json<serde_json::Value> {
 }
 
 async fn models(State(state): State<ApiState>, headers: HeaderMap) -> Response {
+    let request_id = Uuid::new_v4().to_string();
     if let Err(resp) = ensure_authorized(&headers, &state.config) {
+        state.record_audit(
+            &request_id,
+            "models",
+            None,
+            OutcomeClass::PolicyDenied,
+            "deny: unauthorized",
+        );
         return resp;
     }
     // List only registered, enabled providers. Never advertise imaginary model
@@ -130,25 +174,26 @@ async fn chat_completions(
     headers: HeaderMap,
     Json(request): Json<ChatCompletionRequest>,
 ) -> Response {
+    let request_id = Uuid::new_v4().to_string();
     if let Err(resp) = ensure_authorized(&headers, &state.config) {
+        state.record_audit(
+            &request_id,
+            "chat",
+            None,
+            OutcomeClass::PolicyDenied,
+            "deny: unauthorized",
+        );
         return resp;
     }
     let model = request.model.clone();
     tracing::debug!(model = %model, stream = request.stream, "chat completion request");
-    if request.stream {
-        return match state.runtime.chat_stream(request).await {
-            Ok(chunks) => {
-                tracing::debug!(model = %model, "chat stream completed");
-                sse_response(&chunks)
-            }
-            Err(e) => {
-                tracing::warn!(model = %model, error = %e, "chat stream failed");
-                error_response(&e)
-            }
-        };
-    }
-    match state.runtime.chat(request).await {
-        Ok(reply) => {
+    let result = if request.stream {
+        state.runtime.chat_stream(request).await.map(|chunks| {
+            tracing::debug!(model = %model, "chat stream completed");
+            sse_response(&chunks)
+        })
+    } else {
+        state.runtime.chat(request).await.map(|reply| {
             tracing::debug!(model = %model, "chat completion completed");
             let body = serde_json::json!({
                 "id": format!("chatcmpl-{}", now_unix_secs()),
@@ -163,9 +208,28 @@ async fn chat_completions(
                 "usage": reply.usage,
             });
             Json(body).into_response()
+        })
+    };
+    match result {
+        Ok(response) => {
+            state.record_audit(
+                &request_id,
+                "chat",
+                Some(&model),
+                OutcomeClass::Success,
+                "allow",
+            );
+            response
         }
         Err(e) => {
             tracing::warn!(model = %model, error = %e, "chat completion failed");
+            state.record_audit(
+                &request_id,
+                "chat",
+                Some(&model),
+                outcome_class(&e),
+                "allow",
+            );
             error_response(&e)
         }
     }
@@ -176,7 +240,15 @@ async fn research(
     headers: HeaderMap,
     Json(req): Json<ResearchRequest>,
 ) -> Response {
+    let request_id = Uuid::new_v4().to_string();
     if let Err(resp) = ensure_authorized(&headers, &state.config) {
+        state.record_audit(
+            &request_id,
+            "research",
+            None,
+            OutcomeClass::PolicyDenied,
+            "deny: unauthorized",
+        );
         return resp;
     }
     let limit = req.limit.unwrap_or(10);
@@ -188,10 +260,24 @@ async fn research(
     {
         Ok(records) => {
             tracing::debug!(connector = %req.connector, count = records.len(), "research completed");
+            state.record_audit(
+                &request_id,
+                "research",
+                Some(&req.connector),
+                OutcomeClass::Success,
+                "allow",
+            );
             Json(serde_json::json!({ "evidence": records })).into_response()
         }
         Err(e) => {
             tracing::warn!(connector = %req.connector, error = %e, "research failed");
+            state.record_audit(
+                &request_id,
+                "research",
+                Some(&req.connector),
+                outcome_class(&e),
+                "allow",
+            );
             error_response(&e)
         }
     }
@@ -202,30 +288,67 @@ async fn fetch(
     headers: HeaderMap,
     Json(req): Json<FetchRequest>,
 ) -> Response {
+    let request_id = Uuid::new_v4().to_string();
     if let Err(resp) = ensure_authorized(&headers, &state.config) {
+        state.record_audit(
+            &request_id,
+            "fetch",
+            None,
+            OutcomeClass::PolicyDenied,
+            "deny: unauthorized",
+        );
         return resp;
     }
-    tracing::debug!(connector = %req.connector, url = %req.url, "fetch request");
+    let safe_url = redact_url(&req.url);
+    tracing::debug!(connector = %req.connector, url = %safe_url, "fetch request");
     // SSRF guard: validate the URL against the egress policy before fetching.
     let resolver = SystemDnsResolver;
     if let Err(e) = validate_egress_url(&req.url, &state.config.egress, &resolver) {
-        tracing::warn!(connector = %req.connector, url = %req.url, error = %e, "fetch egress validation failed");
+        tracing::warn!(connector = %req.connector, url = %safe_url, error = %e, "fetch egress validation failed");
+        state.record_audit(
+            &request_id,
+            "fetch",
+            Some(&req.connector),
+            outcome_class(&e),
+            "deny: egress policy",
+        );
         return error_response(&e);
     }
     let url = match url::Url::parse(&req.url) {
         Ok(u) => u,
         Err(e) => {
-            tracing::warn!(connector = %req.connector, url = %req.url, error = %e, "fetch invalid url");
+            tracing::warn!(connector = %req.connector, url = %safe_url, error = %e, "fetch invalid url");
+            state.record_audit(
+                &request_id,
+                "fetch",
+                Some(&req.connector),
+                OutcomeClass::Failure,
+                "allow",
+            );
             return error_response(&WebGateError::InvalidRequest(format!("invalid url: {e}")));
         }
     };
     match state.runtime.fetch_evidence(&req.connector, url).await {
         Ok(record) => {
-            tracing::debug!(connector = %req.connector, url = %req.url, "fetch completed");
+            tracing::debug!(connector = %req.connector, url = %safe_url, "fetch completed");
+            state.record_audit(
+                &request_id,
+                "fetch",
+                Some(&req.connector),
+                OutcomeClass::Success,
+                "allow",
+            );
             Json(serde_json::json!({ "evidence": record })).into_response()
         }
         Err(e) => {
-            tracing::warn!(connector = %req.connector, url = %req.url, error = %e, "fetch failed");
+            tracing::warn!(connector = %req.connector, url = %safe_url, error = %e, "fetch failed");
+            state.record_audit(
+                &request_id,
+                "fetch",
+                Some(&req.connector),
+                outcome_class(&e),
+                "allow",
+            );
             error_response(&e)
         }
     }
@@ -236,33 +359,88 @@ async fn crawl(
     headers: HeaderMap,
     Json(req): Json<CrawlRequest>,
 ) -> Response {
+    let request_id = Uuid::new_v4().to_string();
     if let Err(resp) = ensure_authorized(&headers, &state.config) {
+        state.record_audit(
+            &request_id,
+            "crawl",
+            None,
+            OutcomeClass::PolicyDenied,
+            "deny: unauthorized",
+        );
         return resp;
     }
-    tracing::debug!(url = %req.url, "crawl request");
+    let safe_url = redact_url(&req.url);
+    tracing::debug!(url = %safe_url, "crawl request");
     // SSRF guard: validate the URL against the egress policy before crawling.
     let resolver = SystemDnsResolver;
     if let Err(e) = validate_egress_url(&req.url, &state.config.egress, &resolver) {
-        tracing::warn!(url = %req.url, error = %e, "crawl egress validation failed");
+        tracing::warn!(url = %safe_url, error = %e, "crawl egress validation failed");
+        state.record_audit(
+            &request_id,
+            "crawl",
+            Some("crawl4ai"),
+            outcome_class(&e),
+            "deny: egress policy",
+        );
         return error_response(&e);
     }
     let url = match url::Url::parse(&req.url) {
         Ok(u) => u,
         Err(e) => {
-            tracing::warn!(url = %req.url, error = %e, "crawl invalid url");
+            tracing::warn!(url = %safe_url, error = %e, "crawl invalid url");
+            state.record_audit(
+                &request_id,
+                "crawl",
+                Some("crawl4ai"),
+                OutcomeClass::Failure,
+                "allow",
+            );
             return error_response(&WebGateError::InvalidRequest(format!("invalid url: {e}")));
         }
     };
     match state.runtime.crawl(url).await {
         Ok(output) => {
-            tracing::debug!(url = %req.url, success = output.success, "crawl completed");
+            tracing::debug!(url = %safe_url, success = output.success, "crawl completed");
+            state.record_audit(
+                &request_id,
+                "crawl",
+                Some("crawl4ai"),
+                OutcomeClass::Success,
+                "allow",
+            );
             Json(serde_json::json!({ "crawl": output })).into_response()
         }
         Err(e) => {
-            tracing::warn!(url = %req.url, error = %e, "crawl failed");
+            tracing::warn!(url = %safe_url, error = %e, "crawl failed");
+            state.record_audit(
+                &request_id,
+                "crawl",
+                Some("crawl4ai"),
+                outcome_class(&e),
+                "allow",
+            );
             error_response(&e)
         }
     }
+}
+
+/// Map a `WebGateError` onto its audit outcome class.
+fn outcome_class(e: &WebGateError) -> OutcomeClass {
+    match e {
+        WebGateError::PolicyDenied(_) => OutcomeClass::PolicyDenied,
+        WebGateError::CompletionUnknown(_) => OutcomeClass::CompletionUnknown,
+        _ => OutcomeClass::Failure,
+    }
+}
+
+/// Read-only view of the in-process audit log. Guarded by the same bearer
+/// token as every other `/v1` route.
+async fn audit_entries(State(state): State<ApiState>, headers: HeaderMap) -> Response {
+    if let Err(resp) = ensure_authorized(&headers, &state.config) {
+        return resp;
+    }
+    Json(serde_json::json!({ "entries": state.audit.entries() })).into_response()
 }
 
 /// Enforce the optional bearer token. Returns an error response when the
@@ -505,5 +683,56 @@ mod tests {
         let bytes = to_bytes(res.into_body(), 1024).await.unwrap();
         let envelope: OpenAiErrorEnvelope = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(envelope.error.code.as_deref(), Some("policy_denied"));
+    }
+
+    #[tokio::test]
+    async fn audit_endpoint_requires_auth_when_token_configured() {
+        let config = ApiConfig {
+            auth_token: Some("secret".to_string()),
+            ..ApiConfig::default()
+        };
+        let app = router(test_runtime(), config);
+        let req = Request::builder()
+            .uri("/v1/audit")
+            .body(Body::empty())
+            .unwrap();
+        let res = app.oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn audit_endpoint_records_denied_operations() {
+        let app = router(test_runtime(), test_config());
+        let req = Request::builder()
+            .method("POST")
+            .uri("/v1/fetch")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::to_vec(&FetchRequest {
+                    connector: "github".to_string(),
+                    url: "http://127.0.0.1/admin".to_string(),
+                })
+                .unwrap(),
+            ))
+            .unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+
+        let req = Request::builder()
+            .uri("/v1/audit")
+            .body(Body::empty())
+            .unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let bytes = to_bytes(res.into_body(), 64 * 1024).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let entries = body["entries"].as_array().unwrap();
+        assert!(!entries.is_empty());
+        let entry = &entries[0];
+        assert_eq!(entry["operation"], "fetch");
+        assert_eq!(entry["outcome"], "policy_denied");
+        assert_eq!(entry["policy_decision"], "deny: egress policy");
+        assert_eq!(entry["backend_id"], "github");
+        assert!(entry["request_id"].as_str().is_some());
     }
 }
