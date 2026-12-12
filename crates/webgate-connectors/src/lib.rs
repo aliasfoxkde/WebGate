@@ -536,11 +536,15 @@ impl SourceConnector for RSSConnector {
         // Simple RSS parsing - extract title and description
         // In a production implementation, this would use a proper RSS parser
         let title = content.find("<title>").and_then(|start| {
-            content[start..].find("</title>").map(|end| content[start + 7..start + end].to_string())
+            content[start..]
+                .find("</title>")
+                .map(|end| content[start + 7..start + end].to_string())
         });
 
         let description = content.find("<description>").and_then(|start| {
-            content[start..].find("</description>").map(|end| content[start + 13..start + end].to_string())
+            content[start..]
+                .find("</description>")
+                .map(|end| content[start + 13..start + end].to_string())
         });
 
         Ok(EvidenceRecord {
