@@ -1727,9 +1727,11 @@ name = "webgate-mcp"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "axum",
  "serde",
  "serde_json",
  "tokio",
+ "tracing",
  "url",
  "webgate-connectors",
  "webgate-core",

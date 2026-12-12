@@ -295,7 +295,7 @@ pub async fn run_http(server: McpServer, addr: std::net::SocketAddr, auth_token:
         State(state): State<HttpState>,
         headers: HeaderMap,
         Json(msg): Json<Value>,
-    ) -> impl IntoResponse {
+    ) -> axum::response::Response {
         // Check authentication if configured.
         if let Some(expected) = &state.auth_token {
             let provided = headers
@@ -310,7 +310,8 @@ pub async fn run_http(server: McpServer, addr: std::net::SocketAddr, auth_token:
                         "id": Value::Null,
                         "error": { "code": -32001, "message": "unauthorized" }
                     })),
-                );
+                )
+                    .into_response();
             }
         }
 
