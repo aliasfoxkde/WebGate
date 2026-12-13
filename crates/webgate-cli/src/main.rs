@@ -15,7 +15,7 @@ use webgate_connectors::{
     RedditConnector, ReqwestClient, RssConfig, RssConnector, XConfig, XConnector,
 };
 use webgate_core::policy::EgressPolicy;
-use webgate_providers::{GenericWebChatAdapter, ProviderRegistry, WebChatConfig, builtin_presets};
+use webgate_providers::{GenericWebChatAdapter, ProviderRegistry, builtin_presets};
 use webgate_runtime::{JobStore, RuntimeLimits, Scheduler, WebGateRuntime};
 
 #[derive(Debug, Parser)]
