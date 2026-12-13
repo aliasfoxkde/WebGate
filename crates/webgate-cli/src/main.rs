@@ -1,13 +1,20 @@
 use anyhow::Result;
 use axum::serve;
 use clap::{Parser, Subcommand};
+use serde::Deserialize;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
 use webgate_api::ApiConfig;
-use webgate_connectors::ConnectorRegistry;
+use webgate_browser::{AgentBrowserConfig, AgentBrowserSupervisor, SystemProcessRunner};
+use webgate_connectors::http::ReqwestClient;
+use webgate_connectors::{
+    ConnectorRegistry, Crawl4AiClient, Crawl4AiConfig, GitHubConfig, GitHubConnector, RedditConfig,
+    RedditConnector, RssConfig, RssConnector, XConfig, XConnector,
+};
 use webgate_core::policy::EgressPolicy;
-use webgate_providers::ProviderRegistry;
+use webgate_providers::{GenericWebChatAdapter, ProviderRegistry, builtin_presets};
 use webgate_runtime::{RuntimeLimits, Scheduler, WebGateRuntime};
 
 #[derive(Debug, Parser)]
@@ -43,12 +50,224 @@ enum Command {
     Doctor,
 }
 
-/// Build the shared runtime. Provider and connector adapters are registered as
-/// they are configured; until then the registries are empty and chat/research
-/// return provider-not-configured rather than fabricated results.
-fn build_runtime() -> WebGateRuntime {
+// ---------------------------------------------------------------------------
+// Configuration file (config/webgate.toml, override with WEBGATE_CONFIG).
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct FileConfig {
+    server: ServerConfig,
+    logging: LoggingConfig,
+    browser: BrowserFileConfig,
+    crawl4ai: Crawl4AiFileConfig,
+    connectors: ConnectorsFileConfig,
+    providers: ProvidersFileConfig,
+    storage: StorageFileConfig,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default)]
+struct ServerConfig {
+    host: String,
+    port: u16,
+    request_timeout_seconds: u64,
+    max_request_bytes: usize,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            host: "127.0.0.1".to_string(),
+            port: 8787,
+            request_timeout_seconds: 180,
+            max_request_bytes: 16 * 1024 * 1024,
+        }
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct LoggingConfig {
+    level: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default)]
+struct BrowserFileConfig {
+    automation_command: String,
+    lightpanda_command: String,
+    headless: bool,
+    session_root: String,
+    max_sessions: usize,
+    operation_timeout_seconds: u64,
+}
+
+impl Default for BrowserFileConfig {
+    fn default() -> Self {
+        Self {
+            automation_command: "agent-browser".to_string(),
+            lightpanda_command: "lightpanda".to_string(),
+            headless: true,
+            session_root: "./data/browser-sessions".to_string(),
+            max_sessions: 4,
+            operation_timeout_seconds: 120,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default)]
+struct Crawl4AiFileConfig {
+    enabled: bool,
+    base_url: String,
+}
+
+impl Default for Crawl4AiFileConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            base_url: "http://127.0.0.1:11235".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct ConnectorsFileConfig {
+    enabled: Vec<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct ProvidersFileConfig {
+    enabled: Vec<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct StorageFileConfig {
+    database_url: String,
+    artifact_root: String,
+}
+
+/// Load the config file. Returns defaults when no file is present.
+fn load_config() -> FileConfig {
+    let path =
+        std::env::var("WEBGATE_CONFIG").unwrap_or_else(|_| "config/webgate.toml".to_string());
+    match std::fs::read_to_string(&path) {
+        Ok(text) => toml::from_str(&text).unwrap_or_else(|e| {
+            eprintln!("warning: failed to parse {path}: {e}; using defaults");
+            FileConfig::default()
+        }),
+        Err(_) => FileConfig::default(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Runtime construction
+// ---------------------------------------------------------------------------
+
+/// Build the shared runtime from the config file and environment.
+///
+/// Provider presets and connectors are registered only when enabled in the
+/// config; until then the registries are empty and chat/research return
+/// provider-not-configured rather than fabricated results.
+fn build_runtime(config: &FileConfig) -> WebGateRuntime {
     let providers = ProviderRegistry::new();
     let connectors = ConnectorRegistry::new();
+
+    // Browser backend shared by all web-chat provider adapters.
+    let browser_backend = Arc::new(AgentBrowserSupervisor::new(
+        AgentBrowserConfig {
+            command: config.browser.automation_command.clone(),
+            enabled: true,
+            timeout: Duration::from_secs(config.browser.operation_timeout_seconds),
+            profile_dir: Some(config.browser.session_root.clone()),
+            ..Default::default()
+        },
+        Arc::new(SystemProcessRunner),
+    ));
+
+    // Register enabled provider presets.
+    for mut preset in builtin_presets() {
+        if config
+            .providers
+            .enabled
+            .iter()
+            .any(|id| id == &preset.provider_id)
+        {
+            preset.enabled = true;
+            providers.register(Arc::new(GenericWebChatAdapter::new(
+                preset,
+                browser_backend.clone(),
+            )));
+        }
+    }
+
+    // Register enabled connectors.
+    let http = Arc::new(ReqwestClient::new());
+    let enabled = &config.connectors.enabled;
+    if enabled.iter().any(|id| id == "github") {
+        connectors.register(Arc::new(GitHubConnector::new(
+            GitHubConfig {
+                enabled: true,
+                token: std::env::var("WEBGATE_GITHUB_TOKEN")
+                    .ok()
+                    .filter(|t| !t.is_empty()),
+                ..Default::default()
+            },
+            http.clone(),
+        )));
+    }
+    if enabled.iter().any(|id| id == "rss") {
+        connectors.register(Arc::new(RssConnector::new(
+            RssConfig {
+                enabled: true,
+                ..Default::default()
+            },
+            http.clone(),
+        )));
+    }
+    if enabled.iter().any(|id| id == "reddit") {
+        connectors.register(Arc::new(RedditConnector::new(
+            RedditConfig {
+                enabled: true,
+                ..Default::default()
+            },
+            http.clone(),
+        )));
+    }
+    if enabled.iter().any(|id| id == "x") {
+        connectors.register(Arc::new(XConnector::new(
+            XConfig {
+                enabled: true,
+                bearer_token: std::env::var("WEBGATE_X_BEARER_TOKEN")
+                    .ok()
+                    .filter(|t| !t.is_empty()),
+                ..Default::default()
+            },
+            http.clone(),
+        )));
+    }
+
+    // Crawl4AI sidecar (optional).
+    let crawl4ai = if config.crawl4ai.enabled {
+        Some(Arc::new(Crawl4AiClient::new(
+            Crawl4AiConfig {
+                enabled: true,
+                base_url: config.crawl4ai.base_url.clone(),
+                token: std::env::var("WEBGATE_CRAWL4AI_TOKEN")
+                    .ok()
+                    .filter(|t| !t.is_empty()),
+                timeout: Duration::from_secs(config.server.request_timeout_seconds),
+            },
+            http,
+        )))
+    } else {
+        None
+    };
+
     let scheduler = Scheduler::new(
         RuntimeLimits::new(
             std::env::var("WEBGATE_MAX_CHAT")
@@ -59,22 +278,21 @@ fn build_runtime() -> WebGateRuntime {
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(8),
-            std::env::var("WEBGATE_MAX_BROWSER")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(4),
+            config.browser.max_sessions,
         ),
-        Duration::from_secs(120),
+        Duration::from_secs(config.server.request_timeout_seconds),
     );
-    WebGateRuntime::new(providers, connectors, scheduler, None)
+
+    WebGateRuntime::new(providers, connectors, scheduler, crawl4ai)
 }
 
-fn api_config() -> ApiConfig {
+fn api_config(config: &FileConfig) -> ApiConfig {
     ApiConfig {
         auth_token: std::env::var("WEBGATE_API_TOKEN")
             .ok()
             .filter(|t| !t.is_empty()),
         egress: EgressPolicy::default(),
+        max_request_bytes: config.server.max_request_bytes,
     }
 }
 
@@ -92,7 +310,8 @@ fn mcp_config() -> webgate_mcp::McpConfig {
 fn doctor() {
     use webgate_core::audit::{redact_secret, redact_url};
 
-    let runtime = build_runtime();
+    let config = load_config();
+    let runtime = build_runtime(&config);
     let providers = runtime.providers().list();
     let enabled = providers.iter().filter(|d| d.enabled).count();
     println!("WebGate doctor");
@@ -120,42 +339,45 @@ fn doctor() {
         }
         _ => println!("  mcp-http auth: DISABLED - set WEBGATE_MCP_TOKEN for non-loopback use"),
     }
-    match std::env::var("WEBGATE_CRAWL4AI_URL") {
-        Ok(url) if !url.is_empty() => println!(
+    if config.crawl4ai.enabled {
+        println!(
             "  crawl4ai sidecar: {} (token {})",
-            redact_url(&url),
+            redact_url(&config.crawl4ai.base_url),
             redact_secret(&std::env::var("WEBGATE_CRAWL4AI_TOKEN").unwrap_or_default()),
-        ),
-        _ => println!("  crawl4ai sidecar: disabled (set WEBGATE_CRAWL4AI_URL to enable)"),
+        );
+    } else {
+        println!("  crawl4ai sidecar: disabled (set [crawl4ai] enabled = true to enable)");
     }
     println!("  egress policy: default (loopback, private, link-local, and metadata IPs blocked)");
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    let config = load_config();
     tracing_subscriber::fmt()
         .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+            EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| EnvFilter::new(&config.logging.level)),
         )
         .init();
 
     match Args::parse().command {
         Command::Serve { host, port } => {
-            let runtime = build_runtime();
-            let config = api_config();
+            let runtime = build_runtime(&config);
+            let config = api_config(&config);
             let address = format!("{host}:{port}");
             let listener = TcpListener::bind(&address).await?;
             tracing::info!(%address, auth = config.auth_token.is_some(), "WebGate API listening");
             serve(listener, webgate_api::router(runtime, config)).await?;
         }
         Command::Mcp => {
-            let runtime = build_runtime();
+            let runtime = build_runtime(&config);
             let config = mcp_config();
             let server = webgate_mcp::McpServer::new(runtime, config);
             webgate_mcp::run_stdio(server).await?;
         }
         Command::McpHttp { host, port } => {
-            let runtime = build_runtime();
+            let runtime = build_runtime(&config);
             let config = mcp_config();
             let server = webgate_mcp::McpServer::new(runtime, config);
             let addr = format!("{host}:{port}")

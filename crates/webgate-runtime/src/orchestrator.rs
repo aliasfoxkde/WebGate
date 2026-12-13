@@ -8,10 +8,11 @@
 use std::sync::Arc;
 
 use webgate_connectors::{ConnectorRegistry, EvidenceRecord, SearchRequest};
+use webgate_core::evidence::{canonicalize_url, content_hash};
 use webgate_core::{ChatCompletionChunk, ChatCompletionRequest, JobKind, WebGateError};
 use webgate_providers::{ProviderRegistry, ProviderReply};
 
-use crate::{JobStore, Scheduler, SessionStore};
+use crate::{CircuitBreaker, JobStore, Scheduler, SessionStore};
 
 /// The WebGate runtime. HTTP, CLI, and MCP facades must call this layer.
 #[derive(Clone)]
@@ -22,6 +23,7 @@ pub struct WebGateRuntime {
     jobs: JobStore,
     sessions: SessionStore,
     crawl4ai: Option<Arc<webgate_connectors::Crawl4AiClient>>,
+    circuit_breaker: CircuitBreaker,
 }
 
 impl WebGateRuntime {
@@ -38,6 +40,7 @@ impl WebGateRuntime {
             jobs: JobStore::default(),
             sessions: SessionStore::default(),
             crawl4ai,
+            circuit_breaker: CircuitBreaker::new(5),
         }
     }
 
@@ -62,9 +65,23 @@ impl WebGateRuntime {
         &self,
         request: ChatCompletionRequest,
     ) -> Result<ProviderReply, WebGateError> {
+        if !self.circuit_breaker.allow() {
+            return Err(WebGateError::PolicyDenied(
+                "circuit breaker open: provider backend is failing".to_string(),
+            ));
+        }
         let _permit = self.scheduler.acquire(JobKind::ChatCompletion).await?;
         let provider = self.route_provider(&request.model)?;
-        provider.complete(request).await
+        match provider.complete(request).await {
+            Ok(reply) => {
+                self.circuit_breaker.record_success();
+                Ok(reply)
+            }
+            Err(e) => {
+                self.circuit_breaker.record_failure();
+                Err(e)
+            }
+        }
     }
 
     /// Route a streaming chat completion; returns OpenAI-compatible chunks.
@@ -72,9 +89,23 @@ impl WebGateRuntime {
         &self,
         request: ChatCompletionRequest,
     ) -> Result<Vec<ChatCompletionChunk>, WebGateError> {
+        if !self.circuit_breaker.allow() {
+            return Err(WebGateError::PolicyDenied(
+                "circuit breaker open: provider backend is failing".to_string(),
+            ));
+        }
         let _permit = self.scheduler.acquire(JobKind::ChatCompletion).await?;
         let provider = self.route_provider(&request.model)?;
-        provider.stream(request).await
+        match provider.stream(request).await {
+            Ok(chunks) => {
+                self.circuit_breaker.record_success();
+                Ok(chunks)
+            }
+            Err(e) => {
+                self.circuit_breaker.record_failure();
+                Err(e)
+            }
+        }
     }
 
     /// Run a research search against a source connector.
@@ -90,13 +121,14 @@ impl WebGateRuntime {
                 "connector {connector_id} is not registered"
             ))
         })?;
-        connector
+        let records = connector
             .search(SearchRequest {
                 query: query.to_string(),
                 limit: Some(limit),
                 cursor: None,
             })
-            .await
+            .await?;
+        Ok(records.into_iter().map(normalize_record).collect())
     }
 
     /// Fetch a single piece of evidence from a source connector.
@@ -110,7 +142,8 @@ impl WebGateRuntime {
                 "connector {connector_id} is not registered"
             ))
         })?;
-        connector.fetch(url).await
+        let record = connector.fetch(url).await?;
+        Ok(normalize_record(record))
     }
 
     /// Crawl a URL using the Crawl4AI sidecar.
@@ -132,6 +165,23 @@ impl WebGateRuntime {
             WebGateError::BackendNotConfigured(format!("no provider registered for model {model}"))
         })
     }
+}
+
+/// Normalize a connector evidence record: canonical URL, content hash from
+/// markdown when missing, and trimmed retrieval timestamp.
+fn normalize_record(mut record: EvidenceRecord) -> EvidenceRecord {
+    if let Some(canonical) = canonicalize_url(record.canonical_url.as_ref()) {
+        if let Ok(url) = url::Url::parse(&canonical) {
+            record.canonical_url = url;
+        }
+    }
+    if record.content_hash.is_none() {
+        if let Some(markdown) = record.markdown.as_deref() {
+            record.content_hash = Some(content_hash(markdown.as_bytes()));
+        }
+    }
+    record.retrieved_at = record.retrieved_at.trim().to_string();
+    record
 }
 
 #[cfg(test)]

@@ -4,7 +4,7 @@
 
 WebGate is a Rust-first service and CLI exposing OpenAI-compatible APIs over browser-backed AI providers, web scraping/crawling, research connectors, and MCP tools.
 
-> **Status: greenfield scaffold.** The repository contains the initial Rust workspace and architectural contracts. The browser/provider/connector integrations are implemented incrementally; this is not yet a production-ready provider gateway.
+> **Status: core runtime implemented.** The Rust workspace, HTTP/CLI/MCP facades, provider/connector registries, scheduler, durable jobs, evidence normalization, audit, and SSRF policy are in place with deterministic fake-adapter tests. Remaining: image/artifact workflows (WG-017), release packaging (WG-018), async endpoints, and scope/retention controls.
 
 ## Design goals
 
@@ -71,10 +71,12 @@ cargo run -p webgate-cli -- serve
 
 Default listener: `127.0.0.1:8787`.
 
-Initial routes:
-- `GET /health`
+Routes:
+- `GET /health`, `GET /ready`, `GET /metrics`
 - `GET /v1/models`
-- `POST /v1/chat/completions`
+- `POST /v1/chat/completions` (JSON and SSE streaming)
+- `POST /v1/research`, `POST /v1/fetch`, `POST /v1/crawl`
+- `GET /v1/audit`, `GET /v1/jobs`, `GET /v1/jobs/{id}`
 
 Until a real provider adapter is configured, chat completions deliberately return `503 provider_not_configured`; WebGate never fabricates success.
 
@@ -82,16 +84,17 @@ Until a real provider adapter is configured, chat completions deliberately retur
 
 | Capability | Status |
 |---|---|
-| Rust workspace and CLI/API scaffold | Initial scaffold; CI validation pending |
-| Provider/connector contracts | Initial interfaces |
-| agent-browser supervisor | Planned |
-| Lightpanda retrieval adapter | Planned |
-| Crawl4AI integration | Designed; planned |
-| ChatGPT/Claude/Gemini/etc. adapters | Planned |
-| Reddit/X/GitHub/RSS connectors | Planned |
-| Streaming, durable jobs, persistence | Planned |
-| MCP server | Designed; planned |
-| Auth, metrics, deployment hardening | Planned |
+| Rust workspace and CLI/API scaffold | Implemented; tests green |
+| Provider/connector contracts and registries | Implemented |
+| agent-browser supervisor | Implemented (fake-runner tested) |
+| Lightpanda retrieval adapter | Implemented (fake-runner tested) |
+| Crawl4AI integration | Implemented (optional sidecar; fake-HTTP tested) |
+| Web-chat adapters (generic + presets) | Implemented; real-account tests opt-in |
+| Reddit/X/GitHub/RSS connectors | Implemented (fake-HTTP tested) |
+| Streaming, durable jobs, recovery | Implemented |
+| MCP server (stdio + HTTP) | Implemented |
+| Auth, SSRF, audit, metrics | Implemented |
+| Image/artifact workflows, release packaging | Planned (WG-017, WG-018) |
 
 ## Important project boundaries
 

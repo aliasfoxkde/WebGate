@@ -128,17 +128,18 @@ pub enum CircuitState {
 }
 
 /// Tracks consecutive failures and opens/closes a circuit.
+#[derive(Clone)]
 pub struct CircuitBreaker {
-    state: std::sync::Mutex<CircuitState>,
-    failure_count: std::sync::Mutex<u32>,
+    state: std::sync::Arc<std::sync::Mutex<CircuitState>>,
+    failure_count: std::sync::Arc<std::sync::Mutex<u32>>,
     failure_threshold: u32,
 }
 
 impl CircuitBreaker {
     pub fn new(failure_threshold: u32) -> Self {
         Self {
-            state: std::sync::Mutex::new(CircuitState::Closed),
-            failure_count: std::sync::Mutex::new(0),
+            state: std::sync::Arc::new(std::sync::Mutex::new(CircuitState::Closed)),
+            failure_count: std::sync::Arc::new(std::sync::Mutex::new(0)),
             failure_threshold,
         }
     }
