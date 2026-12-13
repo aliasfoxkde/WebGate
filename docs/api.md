@@ -16,16 +16,20 @@ WebGate exposes OpenAI-compatible interfaces first, with WebGate-specific extens
 | Method | Path | Purpose |
 |---|---|---|
 | GET | `/health` | Liveness |
+| GET | `/metrics` | Runtime counters (provider/connector counts) |
+| GET | `/ready` | Readiness based on configured backends |
 | GET | `/v1/models` | Enabled models and capability metadata |
-| POST | `/v1/chat/completions` | OpenAI-compatible chat |
-| POST | `/v1/images/generations` | Image-generation extension |
-| POST | `/v1/research` | Start a research workflow |
-| GET | `/v1/jobs/{job_id}` | Read job state/result |
-| DELETE | `/v1/jobs/{job_id}` | Request cancellation |
-| GET | `/v1/providers` | Provider status/capabilities |
-| GET | `/v1/connectors` | Connector status/capabilities |
+| POST | `/v1/chat/completions` | OpenAI-compatible chat; SSE when `stream: true` |
+| POST | `/v1/research` | Evidence retrieval through a configured connector |
+| POST | `/v1/fetch` | SSRF-validated single-URL evidence retrieval |
+| POST | `/v1/crawl` | Crawl4AI sidecar crawl (when configured) |
+| GET | `/v1/audit` | Recent audit entries (bearer-guarded) |
 
-The initial scaffold implements liveness, model discovery, and a deliberate `503 provider_not_configured` response for chat until a provider is registered.
+Chat returns `503 provider_not_configured` until a provider is registered; WebGate never fabricates completions. All `/v1` routes require the bearer token when `WEBGATE_API_TOKEN` is set. URL-fetching endpoints validate against the egress policy before any network egress.
+
+## Audit
+
+Every `/v1` operation records an audit entry: request ID, operation, backend ID, timestamp, outcome class (`success`, `policy_denied`, `failure`, `completion_unknown`), and policy decision. Entries are kept in a bounded in-process log, emitted as redacted tracing events, and readable via `GET /v1/audit`. Secrets never appear in logs; URLs are logged without query or fragment.
 
 ## Model naming
 

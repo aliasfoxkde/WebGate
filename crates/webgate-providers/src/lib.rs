@@ -3,9 +3,15 @@
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use webgate_core::{ChatCompletionRequest, WebGateError};
+use webgate_core::{ChatCompletionChunk, ChatCompletionRequest, WebGateError};
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+pub mod presets;
+pub mod webchat;
+
+pub use presets::builtin_presets;
+pub use webchat::{GenericWebChatAdapter, WebChatConfig};
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ProviderCapabilities {
     pub chat: bool,
     pub streaming: bool,
@@ -37,6 +43,28 @@ pub trait ProviderAdapter: Send + Sync {
     fn descriptor(&self) -> ProviderDescriptor;
     async fn complete(&self, request: ChatCompletionRequest)
     -> Result<ProviderReply, WebGateError>;
+    /// Stream the completion as OpenAI-compatible chunks. The default
+    /// implementation runs `complete` and emits the full text as a single
+    /// chunk; providers with true token streaming override this.
+    async fn stream(
+        &self,
+        request: ChatCompletionRequest,
+    ) -> Result<Vec<ChatCompletionChunk>, WebGateError> {
+        let model = request.model.clone();
+        let reply = self.complete(request).await?;
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let id = format!("chatcmpl-{}-{}", self.descriptor().id, nanos);
+        Ok(vec![ChatCompletionChunk::delta(
+            &id,
+            &model,
+            Some("assistant"),
+            Some(&reply.text),
+            Some("stop"),
+        )])
+    }
 }
 
 use std::collections::HashMap;
@@ -150,118 +178,5 @@ mod tests {
         }));
         assert!(registry.find_for_model("openai:gpt-4").is_some());
         assert!(registry.find_for_model("unknown:model").is_none());
-    }
-}
-
-use webgate_browser::{AgentBrowserSupervisor, BrowserSessionRequest};
-
-/// Generic web-chat adapter using agent-browser supervisor.
-pub struct GenericWebChatAdapter {
-    supervisor: AgentBrowserSupervisor,
-    provider_id: String,
-    display_name: String,
-}
-
-impl GenericWebChatAdapter {
-    pub fn new(
-        supervisor: AgentBrowserSupervisor,
-        provider_id: String,
-        display_name: String,
-    ) -> Self {
-        Self {
-            supervisor,
-            provider_id,
-            display_name,
-        }
-    }
-}
-
-#[async_trait]
-impl ProviderAdapter for GenericWebChatAdapter {
-    fn descriptor(&self) -> ProviderDescriptor {
-        ProviderDescriptor {
-            id: self.provider_id.clone(),
-            display_name: self.display_name.clone(),
-            enabled: true,
-            capabilities: ProviderCapabilities {
-                chat: true,
-                streaming: false,
-                image_generation: false,
-                reference_images: false,
-                file_upload: false,
-                conversation_resume: true,
-                usage_reporting: false,
-            },
-        }
-    }
-
-    async fn complete(
-        &self,
-        request: ChatCompletionRequest,
-    ) -> Result<ProviderReply, WebGateError> {
-        // Create a session for this conversation
-        let session_id = format!("chat-{}", uuid::Uuid::new_v4());
-        let session_request = BrowserSessionRequest {
-            session_id: session_id.clone(),
-            profile_key: None,
-            headless: true,
-        };
-
-        self.supervisor.create_session(session_request).await?;
-
-        // Navigate to the chat interface (placeholder URL)
-        // In a real implementation, this would be provider-specific
-        self.supervisor
-            .navigate(&session_id, "https://chat.example.com")
-            .await?;
-
-        // Extract the last user message
-        let last_message = request
-            .messages
-            .last()
-            .ok_or_else(|| WebGateError::InvalidRequest("no messages provided".to_string()))?;
-
-        // Submit the message (placeholder implementation)
-        // In a real implementation, this would interact with the web UI
-        let response_text = format!("Echo: {}", last_message.content);
-
-        // Close the session
-        self.supervisor.close_session(&session_id).await?;
-
-        Ok(ProviderReply {
-            text: response_text,
-            conversation_id: Some(session_id),
-            upstream_message_id: None,
-            usage: None,
-        })
-    }
-}
-
-#[cfg(test)]
-mod web_chat_tests {
-    use super::*;
-    use std::path::PathBuf;
-    use webgate_browser::SupervisorConfig;
-
-    #[test]
-    fn generic_adapter_descriptor() {
-        let config = SupervisorConfig {
-            binary_path: Some(PathBuf::from("/nonexistent/agent-browser")),
-            timeout: std::time::Duration::from_secs(5),
-            max_output_bytes: 1024,
-        };
-        let supervisor = AgentBrowserSupervisor::new(config);
-        let adapter = GenericWebChatAdapter::new(
-            supervisor,
-            "test-provider".to_string(),
-            "Test Provider".to_string(),
-        );
-
-        let descriptor = adapter.descriptor();
-        assert_eq!(descriptor.id, "test-provider");
-        assert_eq!(descriptor.display_name, "Test Provider");
-        assert!(descriptor.enabled);
-        assert!(descriptor.capabilities.chat);
-        assert!(descriptor.capabilities.conversation_resume);
     }
 }

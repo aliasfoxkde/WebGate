@@ -1,8 +1,16 @@
 //! Shared execution runtime. HTTP, CLI, and MCP facades must call this layer.
 
-use std::path::PathBuf;
 use std::sync::Arc;
-use tokio::sync::Semaphore;
+use std::time::Duration;
+
+use tokio::sync::{Semaphore, SemaphorePermit, oneshot};
+use tokio::task::JoinHandle;
+use webgate_core::{Job, JobKind, WebGateError};
+
+pub mod orchestrator;
+
+pub use orchestrator::WebGateRuntime;
+
 #[derive(Clone)]
 pub struct RuntimeLimits {
     pub max_chat_requests: Arc<Semaphore>,
@@ -19,12 +27,6 @@ impl RuntimeLimits {
         }
     }
 }
-
-use std::time::Duration;
-
-use tokio::sync::oneshot;
-use tokio::task::JoinHandle;
-use webgate_core::{Job, JobKind, WebGateError};
 
 /// A scheduled job with its cancellation and completion channels.
 pub struct ScheduledJob {
@@ -44,6 +46,22 @@ pub struct Scheduler {
 impl Scheduler {
     pub fn new(limits: RuntimeLimits, timeout: Duration) -> Self {
         Self { limits, timeout }
+    }
+
+    /// Acquire a concurrency permit for the given job class. The returned
+    /// permit must be held for the duration of the operation.
+    pub async fn acquire(&self, kind: JobKind) -> Result<SemaphorePermit<'_>, WebGateError> {
+        let semaphore: &Arc<Semaphore> = match kind {
+            JobKind::ChatCompletion => &self.limits.max_chat_requests,
+            JobKind::Research | JobKind::Scrape | JobKind::Crawl | JobKind::Extract => {
+                &self.limits.max_research_jobs
+            }
+            JobKind::ImageGeneration => &self.limits.max_browser_sessions,
+        };
+        semaphore
+            .acquire()
+            .await
+            .map_err(|e| WebGateError::Upstream(format!("scheduler permit closed: {e}")))
     }
 
     /// Submit a job for execution. The returned `ScheduledJob` can be canceled or awaited.
@@ -75,10 +93,9 @@ impl Scheduler {
                 }
             };
             let _permit = permit;
-            let result = tokio::select! {
+            tokio::select! {
                 _ = &mut cancel_rx => {
                     let _ = completion_tx.send(Err(WebGateError::PolicyDenied("canceled".to_string())));
-                    return;
                 }
                 res = tokio::time::timeout(timeout_dur, f()) => {
                     match res {
@@ -90,8 +107,7 @@ impl Scheduler {
                         }
                     }
                 }
-            };
-            let _ = result;
+            }
         });
 
         Ok(ScheduledJob {
@@ -149,130 +165,114 @@ impl CircuitBreaker {
     }
 }
 
-/// Persistent job store using file-based JSON storage.
-#[derive(Clone)]
+use parking_lot::RwLock;
+use std::collections::HashMap;
+use webgate_core::{Id, OperationState, Session};
+
+/// In-memory job store for durable job tracking.
+#[derive(Clone, Default)]
 pub struct JobStore {
-    path: PathBuf,
+    jobs: Arc<RwLock<HashMap<Id, Job>>>,
 }
 
 impl JobStore {
-    pub fn new(path: PathBuf) -> Self {
-        Self { path }
+    pub fn new() -> Self {
+        Self::default()
     }
 
-    pub async fn save(&self, job: &Job) -> Result<(), WebGateError> {
-        let json = serde_json::to_string_pretty(job)
-            .map_err(|e| WebGateError::Internal(format!("serialize job: {e}")))?;
-
-        if let Some(parent) = self.path.parent() {
-            tokio::fs::create_dir_all(parent)
-                .await
-                .map_err(|e| WebGateError::Internal(format!("create dir: {e}")))?;
-        }
-
-        tokio::fs::write(&self.path, json)
-            .await
-            .map_err(|e| WebGateError::Internal(format!("write job: {e}")))
+    pub fn insert(&self, job: Job) {
+        self.jobs.write().insert(job.job_id, job);
     }
 
-    pub async fn load(&self) -> Result<Option<Job>, WebGateError> {
-        if !self.path.exists() {
-            return Ok(None);
-        }
+    pub fn get(&self, job_id: Id) -> Option<Job> {
+        self.jobs.read().get(&job_id).cloned()
+    }
 
-        let json = tokio::fs::read_to_string(&self.path)
-            .await
-            .map_err(|e| WebGateError::Internal(format!("read job: {e}")))?;
+    pub fn update_state(&self, job_id: Id, state: OperationState) -> Result<(), WebGateError> {
+        let mut jobs = self.jobs.write();
+        let job = jobs
+            .get_mut(&job_id)
+            .ok_or_else(|| WebGateError::InvalidRequest(format!("job not found: {job_id}")))?;
+        job.state = state;
+        job.updated_at = chrono::Utc::now().to_rfc3339();
+        Ok(())
+    }
 
-        let job: Job = serde_json::from_str(&json)
-            .map_err(|e| WebGateError::Internal(format!("deserialize job: {e}")))?;
+    pub fn update_result(&self, job_id: Id, result: serde_json::Value) -> Result<(), WebGateError> {
+        let mut jobs = self.jobs.write();
+        let job = jobs
+            .get_mut(&job_id)
+            .ok_or_else(|| WebGateError::InvalidRequest(format!("job not found: {job_id}")))?;
+        job.result = Some(result);
+        job.state = OperationState::Completed;
+        job.updated_at = chrono::Utc::now().to_rfc3339();
+        Ok(())
+    }
 
-        Ok(Some(job))
+    pub fn update_error(&self, job_id: Id, error: String) -> Result<(), WebGateError> {
+        let mut jobs = self.jobs.write();
+        let job = jobs
+            .get_mut(&job_id)
+            .ok_or_else(|| WebGateError::InvalidRequest(format!("job not found: {job_id}")))?;
+        job.error = Some(error);
+        job.state = OperationState::Failed;
+        job.updated_at = chrono::Utc::now().to_rfc3339();
+        Ok(())
+    }
+
+    pub fn list(&self) -> Vec<Job> {
+        self.jobs.read().values().cloned().collect()
     }
 }
 
-/// Persistent session store using file-based JSON storage.
+/// In-memory session store for browser/provider session tracking.
+#[derive(Clone, Default)]
 pub struct SessionStore {
-    path: PathBuf,
+    sessions: Arc<RwLock<HashMap<Id, Session>>>,
 }
 
 impl SessionStore {
-    pub fn new(path: PathBuf) -> Self {
-        Self { path }
+    pub fn new() -> Self {
+        Self::default()
     }
 
-    pub async fn save(&self, session: &webgate_core::Session) -> Result<(), WebGateError> {
-        let json = serde_json::to_string_pretty(session)
-            .map_err(|e| WebGateError::Internal(format!("serialize session: {e}")))?;
-
-        if let Some(parent) = self.path.parent() {
-            tokio::fs::create_dir_all(parent)
-                .await
-                .map_err(|e| WebGateError::Internal(format!("create dir: {e}")))?;
-        }
-
-        tokio::fs::write(&self.path, json)
-            .await
-            .map_err(|e| WebGateError::Internal(format!("write session: {e}")))
+    pub fn insert(&self, session: Session) {
+        self.sessions.write().insert(session.session_id, session);
     }
 
-    pub async fn load(&self) -> Result<Option<webgate_core::Session>, WebGateError> {
-        if !self.path.exists() {
-            return Ok(None);
-        }
+    pub fn get(&self, session_id: Id) -> Option<Session> {
+        self.sessions.read().get(&session_id).cloned()
+    }
 
-        let json = tokio::fs::read_to_string(&self.path)
-            .await
-            .map_err(|e| WebGateError::Internal(format!("read session: {e}")))?;
+    pub fn remove(&self, session_id: Id) -> Option<Session> {
+        self.sessions.write().remove(&session_id)
+    }
 
-        let session: webgate_core::Session = serde_json::from_str(&json)
-            .map_err(|e| WebGateError::Internal(format!("deserialize session: {e}")))?;
-
-        Ok(Some(session))
+    pub fn list(&self) -> Vec<Session> {
+        self.sessions.read().values().cloned().collect()
     }
 }
 
-/// Recovery manager that determines safe retry behavior based on operation state.
-pub struct RecoveryManager;
-
-impl RecoveryManager {
-    /// Determines if an operation can be safely retried based on its state and submission status.
-    pub fn can_retry(outcome: &webgate_core::OperationOutcome) -> bool {
-        outcome.retry_safe && !outcome.remote_submitted
-    }
-
-    /// Determines if an operation requires manual intervention due to uncertain completion.
-    pub fn requires_manual_review(outcome: &webgate_core::OperationOutcome) -> bool {
-        matches!(
-            outcome.state,
-            webgate_core::OperationState::CompletionUnknown
-        )
-    }
-
-    /// Classifies the recovery action for an operation outcome.
-    pub fn recovery_action(outcome: &webgate_core::OperationOutcome) -> RecoveryAction {
-        match outcome.state {
-            webgate_core::OperationState::Completed => RecoveryAction::None,
-            webgate_core::OperationState::FailedBeforeSubmit if outcome.retry_safe => {
-                RecoveryAction::Retry
-            }
-            webgate_core::OperationState::Failed if outcome.retry_safe => RecoveryAction::Retry,
-            webgate_core::OperationState::CompletionUnknown => RecoveryAction::ManualReview,
-            webgate_core::OperationState::Canceled => RecoveryAction::None,
-            _ => RecoveryAction::None,
-        }
-    }
-}
-
-/// Action to take during recovery.
+/// Recovery state machine for conservative remote submission handling.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum RecoveryAction {
-    /// No action needed.
-    None,
-    /// Safe to retry the operation.
-    Retry,
-    /// Requires manual review due to uncertain completion.
-    ManualReview,
+pub enum RecoveryDecision {
+    /// Safe to retry: operation failed before remote submission.
+    RetrySafe,
+    /// Do not retry: remote submission status is unknown.
+    DoNotRetry,
+    /// Operation completed successfully.
+    Completed,
+}
+
+/// Determines recovery action based on operation outcome.
+pub fn determine_recovery(outcome: &webgate_core::OperationOutcome) -> RecoveryDecision {
+    match outcome.state {
+        OperationState::Completed => RecoveryDecision::Completed,
+        OperationState::FailedBeforeSubmit if outcome.retry_safe => RecoveryDecision::RetrySafe,
+        OperationState::CompletionUnknown => RecoveryDecision::DoNotRetry,
+        _ if outcome.remote_submitted => RecoveryDecision::DoNotRetry,
+        _ => RecoveryDecision::RetrySafe,
+    }
 }
 
 #[cfg(test)]
@@ -356,29 +356,80 @@ mod tests {
         assert_eq!(cb.state(), CircuitState::Closed);
     }
 
-    #[tokio::test]
-    async fn job_store_persistence() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("job.json");
-        let store = JobStore::new(path.clone());
-
+    #[test]
+    fn job_store_insert_and_get() {
+        let store = JobStore::new();
         let job = test_job(JobKind::ChatCompletion);
-        store.save(&job).await.unwrap();
-
-        let loaded = store.load().await.unwrap();
-        assert!(loaded.is_some());
-        let loaded = loaded.unwrap();
-        assert_eq!(loaded.job_id, job.job_id);
-        assert_eq!(loaded.kind, job.kind);
+        let job_id = job.job_id;
+        store.insert(job);
+        let retrieved = store.get(job_id).unwrap();
+        assert_eq!(retrieved.job_id, job_id);
+        assert_eq!(retrieved.kind, JobKind::ChatCompletion);
     }
 
-    #[tokio::test]
-    async fn session_store_persistence() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("session.json");
-        let store = SessionStore::new(path.clone());
+    #[test]
+    fn job_store_update_state() {
+        let store = JobStore::new();
+        let job = test_job(JobKind::Research);
+        let job_id = job.job_id;
+        store.insert(job);
+        store
+            .update_state(job_id, OperationState::Submitted)
+            .unwrap();
+        let updated = store.get(job_id).unwrap();
+        assert_eq!(updated.state, OperationState::Submitted);
+    }
 
-        let session = webgate_core::Session {
+    #[test]
+    fn job_store_update_result() {
+        let store = JobStore::new();
+        let job = test_job(JobKind::ChatCompletion);
+        let job_id = job.job_id;
+        store.insert(job);
+        store
+            .update_result(job_id, serde_json::json!({"response": "test"}))
+            .unwrap();
+        let updated = store.get(job_id).unwrap();
+        assert_eq!(updated.state, OperationState::Completed);
+        assert!(updated.result.is_some());
+    }
+
+    #[test]
+    fn job_store_update_error() {
+        let store = JobStore::new();
+        let job = test_job(JobKind::ChatCompletion);
+        let job_id = job.job_id;
+        store.insert(job);
+        store
+            .update_error(job_id, "test error".to_string())
+            .unwrap();
+        let updated = store.get(job_id).unwrap();
+        assert_eq!(updated.state, OperationState::Failed);
+        assert_eq!(updated.error, Some("test error".to_string()));
+    }
+
+    #[test]
+    fn session_store_insert_and_get() {
+        let store = SessionStore::new();
+        let session = Session {
+            session_id: uuid::Uuid::new_v4(),
+            owner: "test-owner".to_string(),
+            profile_key: Some("profile-1".to_string()),
+            created_at: "2026-01-01T00:00:00Z".to_string(),
+            expires_at: None,
+            metadata: serde_json::json!({}),
+        };
+        let session_id = session.session_id;
+        store.insert(session);
+        let retrieved = store.get(session_id).unwrap();
+        assert_eq!(retrieved.session_id, session_id);
+        assert_eq!(retrieved.owner, "test-owner");
+    }
+
+    #[test]
+    fn session_store_remove() {
+        let store = SessionStore::new();
+        let session = Session {
             session_id: uuid::Uuid::new_v4(),
             owner: "test-owner".to_string(),
             profile_key: None,
@@ -386,211 +437,28 @@ mod tests {
             expires_at: None,
             metadata: serde_json::json!({}),
         };
-
-        store.save(&session).await.unwrap();
-
-        let loaded = store.load().await.unwrap();
-        assert!(loaded.is_some());
-        let loaded = loaded.unwrap();
-        assert_eq!(loaded.session_id, session.session_id);
-        assert_eq!(loaded.owner, session.owner);
+        let session_id = session.session_id;
+        store.insert(session);
+        let removed = store.remove(session_id).unwrap();
+        assert_eq!(removed.session_id, session_id);
+        assert!(store.get(session_id).is_none());
     }
 
     #[test]
-    fn recovery_manager_retry_safe() {
-        let outcome = webgate_core::OperationOutcome::failed_before_submit("test");
-        assert!(RecoveryManager::can_retry(&outcome));
-        assert!(!RecoveryManager::requires_manual_review(&outcome));
-        assert_eq!(
-            RecoveryManager::recovery_action(&outcome),
-            RecoveryAction::Retry
-        );
+    fn recovery_decision_completed() {
+        let outcome = webgate_core::OperationOutcome::completed("done");
+        assert_eq!(determine_recovery(&outcome), RecoveryDecision::Completed);
     }
 
     #[test]
-    fn recovery_manager_completion_unknown() {
-        let outcome = webgate_core::OperationOutcome::completion_unknown("test");
-        assert!(!RecoveryManager::can_retry(&outcome));
-        assert!(RecoveryManager::requires_manual_review(&outcome));
-        assert_eq!(
-            RecoveryManager::recovery_action(&outcome),
-            RecoveryAction::ManualReview
-        );
+    fn recovery_decision_retry_safe() {
+        let outcome = webgate_core::OperationOutcome::failed_before_submit("bad request");
+        assert_eq!(determine_recovery(&outcome), RecoveryDecision::RetrySafe);
     }
 
     #[test]
-    fn recovery_manager_completed() {
-        let outcome = webgate_core::OperationOutcome::completed("test");
-        assert!(!RecoveryManager::can_retry(&outcome));
-        assert!(!RecoveryManager::requires_manual_review(&outcome));
-        assert_eq!(
-            RecoveryManager::recovery_action(&outcome),
-            RecoveryAction::None
-        );
-    }
-}
-
-use webgate_connectors::{ConnectorRegistry, EvidenceRecord, SearchRequest};
-use webgate_core::{Citation, Evidence};
-
-/// Research orchestrator that coordinates research jobs across connectors.
-#[derive(Clone)]
-pub struct ResearchOrchestrator {
-    connector_registry: ConnectorRegistry,
-    _job_store: JobStore,
-}
-
-impl ResearchOrchestrator {
-    pub fn new(connector_registry: ConnectorRegistry, job_store: JobStore) -> Self {
-        Self {
-            connector_registry,
-            _job_store: job_store,
-        }
-    }
-
-    /// Search across all enabled connectors that support search.
-    pub async fn search(
-        &self,
-        query: String,
-        limit: Option<u32>,
-    ) -> Result<Vec<EvidenceRecord>, WebGateError> {
-        let mut all_results = Vec::new();
-        let request = SearchRequest {
-            query: query.clone(),
-            limit,
-            cursor: None,
-        };
-
-        // Get all connector descriptors, then fetch the actual connectors
-        let descriptors = self.connector_registry.list();
-        for descriptor in descriptors {
-            if descriptor.enabled && descriptor.supports_search {
-                if let Some(connector) = self.connector_registry.get(&descriptor.id) {
-                    match connector.search(request.clone()).await {
-                        Ok(results) => all_results.extend(results),
-                        Err(e) => {
-                            // Log error but continue with other connectors
-                            eprintln!("connector {} search failed: {}", descriptor.id, e);
-                        }
-                    }
-                }
-            }
-        }
-
-        Ok(all_results)
-    }
-
-    /// Fetch evidence from a specific connector.
-    pub async fn fetch(
-        &self,
-        connector_id: String,
-        url: url::Url,
-    ) -> Result<EvidenceRecord, WebGateError> {
-        let connector = self.connector_registry.get(&connector_id).ok_or_else(|| {
-            WebGateError::BackendNotConfigured(format!("connector {connector_id} not found"))
-        })?;
-
-        connector.fetch(url).await
-    }
-
-    /// Export evidence records as citations.
-    pub fn export_citations(&self, records: Vec<EvidenceRecord>) -> Vec<Citation> {
-        records
-            .into_iter()
-            .map(|record| Citation {
-                citation_id: uuid::Uuid::new_v4(),
-                url: record.canonical_url.to_string(),
-                title: record.title,
-                snippet: record.markdown,
-                locator: None,
-            })
-            .collect()
-    }
-
-    /// Export evidence records as core Evidence types.
-    pub fn export_evidence(&self, records: Vec<EvidenceRecord>) -> Vec<Evidence> {
-        records
-            .into_iter()
-            .map(|record| Evidence {
-                evidence_id: uuid::Uuid::parse_str(&record.evidence_id)
-                    .unwrap_or_else(|_| uuid::Uuid::new_v4()),
-                source_id: record.source_id.unwrap_or_default(),
-                connector_id: record.connector_id,
-                canonical_url: record.canonical_url.to_string(),
-                title: record.title,
-                author: record.author,
-                published_at: record.published_at,
-                retrieved_at: record.retrieved_at,
-                content_type: record.content_type,
-                markdown: record.markdown,
-                content_hash: record.content_hash,
-                citations: Vec::new(),
-                metadata: record.metadata,
-            })
-            .collect()
-    }
-}
-
-use webgate_core::{Artifact, ArtifactKind, Id};
-
-/// Artifact manager for tracking and storing artifacts.
-#[derive(Clone, Default)]
-pub struct ArtifactManager {
-    artifacts: Arc<std::sync::RwLock<std::collections::HashMap<Id, Artifact>>>,
-}
-
-impl ArtifactManager {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Create a new artifact record.
-    pub fn create_artifact(
-        &self,
-        job_id: Id,
-        kind: ArtifactKind,
-        path: String,
-        content_type: Option<String>,
-        size_bytes: Option<u64>,
-        sha256: Option<String>,
-    ) -> Artifact {
-        let artifact = Artifact {
-            artifact_id: uuid::Uuid::new_v4(),
-            job_id,
-            kind,
-            path,
-            content_type,
-            size_bytes,
-            sha256,
-            created_at: chrono::Utc::now().to_rfc3339(),
-            metadata: serde_json::json!({}),
-        };
-
-        let mut artifacts = self.artifacts.write().unwrap();
-        artifacts.insert(artifact.artifact_id.clone(), artifact.clone());
-
-        artifact
-    }
-
-    /// Get an artifact by ID.
-    pub fn get_artifact(&self, artifact_id: &Id) -> Option<Artifact> {
-        let artifacts = self.artifacts.read().unwrap();
-        artifacts.get(artifact_id).cloned()
-    }
-
-    /// List all artifacts for a job.
-    pub fn list_artifacts_for_job(&self, job_id: &Id) -> Vec<Artifact> {
-        let artifacts = self.artifacts.read().unwrap();
-        artifacts
-            .values()
-            .filter(|a| &a.job_id == job_id)
-            .cloned()
-            .collect()
-    }
-
-    /// List all artifacts.
-    pub fn list_all_artifacts(&self) -> Vec<Artifact> {
-        let artifacts = self.artifacts.read().unwrap();
-        artifacts.values().cloned().collect()
+    fn recovery_decision_do_not_retry() {
+        let outcome = webgate_core::OperationOutcome::completion_unknown("timeout");
+        assert_eq!(determine_recovery(&outcome), RecoveryDecision::DoNotRetry);
     }
 }

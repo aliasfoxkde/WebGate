@@ -1,29 +1,111 @@
 //! HTTP facade. Business logic belongs in webgate-runtime, not route handlers.
+//!
+//! Every route except `/health` is guarded by an optional bearer token. URL
+//! fetching is validated against the egress (SSRF) policy before any request
+//! leaves the process. Retrieved evidence is returned as untrusted data.
 
 use axum::{
     Json, Router,
     extract::State,
-    response::{
-        IntoResponse,
-        sse::{Event, Sse},
-    },
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
     routing::{get, post},
 };
-use futures::stream;
+use uuid::Uuid;
+use webgate_core::audit::{AuditEntry, AuditLog, OutcomeClass, redact_url};
+use webgate_core::policy::{EgressPolicy, SystemDnsResolver, validate_egress_url};
 use webgate_core::{
-    ChatCompletionChoice, ChatCompletionChunk, ChatCompletionChunkChoice, ChatCompletionRequest,
-    ChatCompletionResponse, ChatMessage, ModelListResponse, Usage,
+    ChatCompletionChunk, ChatCompletionRequest, ModelListResponse, ModelObject, OpenAiError,
+    OpenAiErrorEnvelope, WebGateError,
 };
+use webgate_runtime::WebGateRuntime;
 
+/// Configuration for the HTTP facade.
 #[derive(Clone, Default)]
-struct ApiState;
+pub struct ApiConfig {
+    /// Optional bearer token. When set, every route except `/health` requires
+    /// `Authorization: Bearer <token>`. When `None`, auth is disabled, which is
+    /// only appropriate for a loopback bind.
+    pub auth_token: Option<String>,
+    /// Egress policy applied to URL-fetching endpoints.
+    pub egress: EgressPolicy,
+}
 
-pub fn router() -> Router {
+#[derive(Clone)]
+struct ApiState {
+    runtime: WebGateRuntime,
+    config: ApiConfig,
+    audit: AuditLog,
+}
+
+impl ApiState {
+    /// Record an audit entry and emit it as a redacted tracing event.
+    fn record_audit(
+        &self,
+        request_id: &str,
+        operation: &str,
+        backend_id: Option<&str>,
+        outcome: OutcomeClass,
+        policy_decision: &str,
+    ) {
+        let mut entry = AuditEntry::new(request_id, operation)
+            .with_outcome(outcome)
+            .with_policy(policy_decision);
+        if let Some(backend_id) = backend_id {
+            entry = entry.with_backend(backend_id);
+        }
+        tracing::info!(
+            request_id = %entry.request_id,
+            operation = %entry.operation,
+            backend_id = entry.backend_id.as_deref().unwrap_or("-"),
+            outcome = ?entry.outcome,
+            policy = %entry.policy_decision,
+            "audit",
+        );
+        self.audit.record(entry);
+    }
+}
+
+/// Build the HTTP router over the shared runtime.
+pub fn router(runtime: WebGateRuntime, config: ApiConfig) -> Router {
+    let state = ApiState {
+        runtime,
+        config,
+        audit: AuditLog::new(1024),
+    };
     Router::new()
         .route("/health", get(health))
+        .route("/metrics", get(metrics))
+        .route("/ready", get(readiness))
         .route("/v1/models", get(models))
         .route("/v1/chat/completions", post(chat_completions))
-        .with_state(ApiState)
+        .route("/v1/research", post(research))
+        .route("/v1/fetch", post(fetch))
+        .route("/v1/crawl", post(crawl))
+        .route("/v1/audit", get(audit_entries))
+        .with_state(state)
+}
+
+/// Request body for `/v1/research`.
+#[derive(serde::Deserialize, serde::Serialize)]
+pub struct ResearchRequest {
+    pub connector: String,
+    pub query: String,
+    #[serde(default)]
+    pub limit: Option<u32>,
+}
+
+/// Request body for `/v1/fetch`.
+#[derive(serde::Deserialize, serde::Serialize)]
+pub struct FetchRequest {
+    pub connector: String,
+    pub url: String,
+}
+
+/// Request body for `/v1/crawl`.
+#[derive(serde::Deserialize, serde::Serialize)]
+pub struct CrawlRequest {
+    pub url: String,
 }
 
 async fn health() -> Json<serde_json::Value> {
@@ -34,159 +116,408 @@ async fn health() -> Json<serde_json::Value> {
     }))
 }
 
-async fn models(State(_state): State<ApiState>) -> Json<ModelListResponse> {
-    // Only registered, enabled providers/models will be listed once the
-    // runtime registry is connected. Never advertise imaginary model IDs.
+async fn metrics(State(state): State<ApiState>) -> Json<serde_json::Value> {
+    let providers = state.runtime.providers().list().len();
+    let connectors = state.runtime.connectors().list().len();
+    Json(serde_json::json!({
+        "providers": providers,
+        "connectors": connectors,
+    }))
+}
+
+async fn readiness(State(state): State<ApiState>) -> Json<serde_json::Value> {
+    let providers_ready = !state.runtime.providers().list().is_empty();
+    let connectors_ready = !state.runtime.connectors().list().is_empty();
+    Json(serde_json::json!({
+        "ready": providers_ready || connectors_ready,
+        "providers": providers_ready,
+        "connectors": connectors_ready,
+    }))
+}
+
+async fn models(State(state): State<ApiState>, headers: HeaderMap) -> Response {
+    let request_id = Uuid::new_v4().to_string();
+    if let Err(resp) = ensure_authorized(&headers, &state.config) {
+        state.record_audit(
+            &request_id,
+            "models",
+            None,
+            OutcomeClass::PolicyDenied,
+            "deny: unauthorized",
+        );
+        return resp;
+    }
+    // List only registered, enabled providers. Never advertise imaginary model
+    // IDs; the model specifier is the provider id (prefix before the first colon).
+    let data = state
+        .runtime
+        .providers()
+        .list()
+        .into_iter()
+        .filter(|d| d.enabled)
+        .map(|d| ModelObject {
+            id: d.id,
+            object: "model".to_string(),
+            created: now_unix_secs(),
+            owned_by: d.display_name,
+        })
+        .collect();
     Json(ModelListResponse {
         object: "list".to_string(),
-        data: Vec::new(),
+        data,
     })
+    .into_response()
 }
 
 async fn chat_completions(
-    State(_state): State<ApiState>,
-    Json(request): Json<ChatCompletionRequest>,
-) -> impl IntoResponse {
-    // Placeholder implementation - actual provider integration comes in WG-009
-    let completion_id = format!("chatcmpl-{}", uuid::Uuid::new_v4());
-    let created = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
-
-    if request.stream {
-        // Streaming response using SSE
-        let stream = stream::iter(vec![
-            Ok::<_, std::convert::Infallible>(
-                Event::default().data(
-                    serde_json::to_string(&ChatCompletionChunk {
-                        id: completion_id.clone(),
-                        object: "chat.completion.chunk".to_string(),
-                        created,
-                        model: request.model.clone(),
-                        choices: vec![ChatCompletionChunkChoice {
-                            index: 0,
-                            delta: ChatMessage {
-                                role: "assistant".to_string(),
-                                content: serde_json::json!("Streaming not yet implemented"),
-                            },
-                            finish_reason: Some("stop".to_string()),
-                        }],
-                    })
-                    .unwrap(),
-                ),
-            ),
-            Ok(Event::default().data("[DONE]")),
-        ]);
-
-        Sse::new(stream).into_response()
-    } else {
-        // Non-streaming response
-        let response = ChatCompletionResponse {
-            id: completion_id,
-            object: "chat.completion".to_string(),
-            created,
-            model: request.model.clone(),
-            choices: vec![ChatCompletionChoice {
-                index: 0,
-                message: ChatMessage {
-                    role: "assistant".to_string(),
-                    content: serde_json::json!(
-                        "Provider not configured. Register a provider adapter in WG-009."
-                    ),
-                },
-                finish_reason: Some("stop".to_string()),
-            }],
-            usage: Some(Usage {
-                prompt_tokens: 10,
-                completion_tokens: 20,
-                total_tokens: 30,
-            }),
-        };
-        Json(response).into_response()
-    }
-}
-
-use axum::http::{HeaderMap, StatusCode};
-use axum::middleware::Next;
-use axum::response::Response;
-
-/// Simple API key authentication middleware.
-pub async fn auth_middleware(
+    State(state): State<ApiState>,
     headers: HeaderMap,
-    request: axum::extract::Request,
-    next: Next,
-) -> Result<Response, StatusCode> {
-    // Check for Authorization header
-    if let Some(auth_header) = headers.get("authorization") {
-        if let Ok(auth_str) = auth_header.to_str() {
-            if auth_str.starts_with("Bearer ") {
-                // In a production implementation, validate the token here
-                // For now, accept any bearer token
-                return Ok(next.run(request).await);
-            }
+    Json(request): Json<ChatCompletionRequest>,
+) -> Response {
+    let request_id = Uuid::new_v4().to_string();
+    if let Err(resp) = ensure_authorized(&headers, &state.config) {
+        state.record_audit(
+            &request_id,
+            "chat",
+            None,
+            OutcomeClass::PolicyDenied,
+            "deny: unauthorized",
+        );
+        return resp;
+    }
+    let model = request.model.clone();
+    tracing::debug!(model = %model, stream = request.stream, "chat completion request");
+    let result = if request.stream {
+        state.runtime.chat_stream(request).await.map(|chunks| {
+            tracing::debug!(model = %model, "chat stream completed");
+            sse_response(&chunks)
+        })
+    } else {
+        state.runtime.chat(request).await.map(|reply| {
+            tracing::debug!(model = %model, "chat completion completed");
+            let body = serde_json::json!({
+                "id": format!("chatcmpl-{}", now_unix_secs()),
+                "object": "chat.completion",
+                "created": now_unix_secs(),
+                "model": model,
+                "choices": [{
+                    "index": 0,
+                    "message": { "role": "assistant", "content": reply.text },
+                    "finish_reason": "stop",
+                }],
+                "usage": reply.usage,
+            });
+            Json(body).into_response()
+        })
+    };
+    match result {
+        Ok(response) => {
+            state.record_audit(
+                &request_id,
+                "chat",
+                Some(&model),
+                OutcomeClass::Success,
+                "allow",
+            );
+            response
+        }
+        Err(e) => {
+            tracing::warn!(model = %model, error = %e, "chat completion failed");
+            state.record_audit(
+                &request_id,
+                "chat",
+                Some(&model),
+                outcome_class(&e),
+                "allow",
+            );
+            error_response(&e)
         }
     }
-
-    // Allow health endpoint without auth
-    if request.uri().path() == "/health" {
-        return Ok(next.run(request).await);
-    }
-
-    Err(StatusCode::UNAUTHORIZED)
 }
 
-/// SSRF protection: validate that a URL is safe to fetch.
-pub fn validate_url_for_ssrf(url: &url::Url) -> Result<(), String> {
-    // Block private IP ranges and localhost
-    match url.host_str() {
-        Some(host) => {
-            if host == "localhost" || host == "127.0.0.1" || host == "::1" {
-                return Err("localhost URLs are not allowed".to_string());
-            }
-
-            // Check for private IP ranges
-            if let Ok(ip) = host.parse::<std::net::IpAddr>() {
-                match ip {
-                    std::net::IpAddr::V4(ipv4) => {
-                        if ipv4.is_loopback() || ipv4.is_private() || ipv4.is_link_local() {
-                            return Err("private IP addresses are not allowed".to_string());
-                        }
-                    }
-                    std::net::IpAddr::V6(ipv6) => {
-                        if ipv6.is_loopback() || ipv6.is_unique_local() {
-                            return Err("private IPv6 addresses are not allowed".to_string());
-                        }
-                    }
-                }
-            }
-
-            Ok(())
+async fn research(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Json(req): Json<ResearchRequest>,
+) -> Response {
+    let request_id = Uuid::new_v4().to_string();
+    if let Err(resp) = ensure_authorized(&headers, &state.config) {
+        state.record_audit(
+            &request_id,
+            "research",
+            None,
+            OutcomeClass::PolicyDenied,
+            "deny: unauthorized",
+        );
+        return resp;
+    }
+    let limit = req.limit.unwrap_or(10);
+    tracing::debug!(connector = %req.connector, query = %req.query, limit = limit, "research request");
+    match state
+        .runtime
+        .research(&req.connector, &req.query, limit)
+        .await
+    {
+        Ok(records) => {
+            tracing::debug!(connector = %req.connector, count = records.len(), "research completed");
+            state.record_audit(
+                &request_id,
+                "research",
+                Some(&req.connector),
+                OutcomeClass::Success,
+                "allow",
+            );
+            Json(serde_json::json!({ "evidence": records })).into_response()
         }
-        None => Err("invalid URL".to_string()),
+        Err(e) => {
+            tracing::warn!(connector = %req.connector, error = %e, "research failed");
+            state.record_audit(
+                &request_id,
+                "research",
+                Some(&req.connector),
+                outcome_class(&e),
+                "allow",
+            );
+            error_response(&e)
+        }
     }
 }
 
-/// Audit log entry.
-#[derive(Clone, Debug, serde::Serialize)]
-pub struct AuditEntry {
-    pub timestamp: String,
-    pub action: String,
-    pub connector_id: Option<String>,
-    pub url: Option<String>,
-    pub status: String,
+async fn fetch(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Json(req): Json<FetchRequest>,
+) -> Response {
+    let request_id = Uuid::new_v4().to_string();
+    if let Err(resp) = ensure_authorized(&headers, &state.config) {
+        state.record_audit(
+            &request_id,
+            "fetch",
+            None,
+            OutcomeClass::PolicyDenied,
+            "deny: unauthorized",
+        );
+        return resp;
+    }
+    let safe_url = redact_url(&req.url);
+    tracing::debug!(connector = %req.connector, url = %safe_url, "fetch request");
+    // SSRF guard: validate the URL against the egress policy before fetching.
+    let resolver = SystemDnsResolver;
+    if let Err(e) = validate_egress_url(&req.url, &state.config.egress, &resolver) {
+        tracing::warn!(connector = %req.connector, url = %safe_url, error = %e, "fetch egress validation failed");
+        state.record_audit(
+            &request_id,
+            "fetch",
+            Some(&req.connector),
+            outcome_class(&e),
+            "deny: egress policy",
+        );
+        return error_response(&e);
+    }
+    let url = match url::Url::parse(&req.url) {
+        Ok(u) => u,
+        Err(e) => {
+            tracing::warn!(connector = %req.connector, url = %safe_url, error = %e, "fetch invalid url");
+            state.record_audit(
+                &request_id,
+                "fetch",
+                Some(&req.connector),
+                OutcomeClass::Failure,
+                "allow",
+            );
+            return error_response(&WebGateError::InvalidRequest(format!("invalid url: {e}")));
+        }
+    };
+    match state.runtime.fetch_evidence(&req.connector, url).await {
+        Ok(record) => {
+            tracing::debug!(connector = %req.connector, url = %safe_url, "fetch completed");
+            state.record_audit(
+                &request_id,
+                "fetch",
+                Some(&req.connector),
+                OutcomeClass::Success,
+                "allow",
+            );
+            Json(serde_json::json!({ "evidence": record })).into_response()
+        }
+        Err(e) => {
+            tracing::warn!(connector = %req.connector, url = %safe_url, error = %e, "fetch failed");
+            state.record_audit(
+                &request_id,
+                "fetch",
+                Some(&req.connector),
+                outcome_class(&e),
+                "allow",
+            );
+            error_response(&e)
+        }
+    }
 }
 
-/// Simple audit logger (in production, this would write to a persistent store).
-pub fn log_audit_entry(entry: AuditEntry) {
-    tracing::info!(
-        timestamp = %entry.timestamp,
-        action = %entry.action,
-        connector_id = ?entry.connector_id,
-        url = ?entry.url,
-        status = %entry.status,
-        "audit"
-    );
+async fn crawl(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Json(req): Json<CrawlRequest>,
+) -> Response {
+    let request_id = Uuid::new_v4().to_string();
+    if let Err(resp) = ensure_authorized(&headers, &state.config) {
+        state.record_audit(
+            &request_id,
+            "crawl",
+            None,
+            OutcomeClass::PolicyDenied,
+            "deny: unauthorized",
+        );
+        return resp;
+    }
+    let safe_url = redact_url(&req.url);
+    tracing::debug!(url = %safe_url, "crawl request");
+    // SSRF guard: validate the URL against the egress policy before crawling.
+    let resolver = SystemDnsResolver;
+    if let Err(e) = validate_egress_url(&req.url, &state.config.egress, &resolver) {
+        tracing::warn!(url = %safe_url, error = %e, "crawl egress validation failed");
+        state.record_audit(
+            &request_id,
+            "crawl",
+            Some("crawl4ai"),
+            outcome_class(&e),
+            "deny: egress policy",
+        );
+        return error_response(&e);
+    }
+    let url = match url::Url::parse(&req.url) {
+        Ok(u) => u,
+        Err(e) => {
+            tracing::warn!(url = %safe_url, error = %e, "crawl invalid url");
+            state.record_audit(
+                &request_id,
+                "crawl",
+                Some("crawl4ai"),
+                OutcomeClass::Failure,
+                "allow",
+            );
+            return error_response(&WebGateError::InvalidRequest(format!("invalid url: {e}")));
+        }
+    };
+    match state.runtime.crawl(url).await {
+        Ok(output) => {
+            tracing::debug!(url = %safe_url, success = output.success, "crawl completed");
+            state.record_audit(
+                &request_id,
+                "crawl",
+                Some("crawl4ai"),
+                OutcomeClass::Success,
+                "allow",
+            );
+            Json(serde_json::json!({ "crawl": output })).into_response()
+        }
+        Err(e) => {
+            tracing::warn!(url = %safe_url, error = %e, "crawl failed");
+            state.record_audit(
+                &request_id,
+                "crawl",
+                Some("crawl4ai"),
+                outcome_class(&e),
+                "allow",
+            );
+            error_response(&e)
+        }
+    }
+}
+
+/// Map a `WebGateError` onto its audit outcome class.
+fn outcome_class(e: &WebGateError) -> OutcomeClass {
+    match e {
+        WebGateError::PolicyDenied(_) => OutcomeClass::PolicyDenied,
+        WebGateError::CompletionUnknown(_) => OutcomeClass::CompletionUnknown,
+        _ => OutcomeClass::Failure,
+    }
+}
+
+/// Read-only view of the in-process audit log. Guarded by the same bearer
+/// token as every other `/v1` route.
+async fn audit_entries(State(state): State<ApiState>, headers: HeaderMap) -> Response {
+    if let Err(resp) = ensure_authorized(&headers, &state.config) {
+        return resp;
+    }
+    Json(serde_json::json!({ "entries": state.audit.entries() })).into_response()
+}
+
+/// Enforce the optional bearer token. Returns an error response when the
+/// token is configured and the request does not present it.
+fn ensure_authorized(headers: &HeaderMap, config: &ApiConfig) -> Result<(), Response> {
+    let Some(expected) = &config.auth_token else {
+        return Ok(());
+    };
+    let provided = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(str::trim);
+    match provided {
+        Some(token) if token == expected => Ok(()),
+        _ => Err((
+            StatusCode::UNAUTHORIZED,
+            Json(OpenAiErrorEnvelope {
+                error: OpenAiError {
+                    message: "a valid bearer token is required".to_string(),
+                    error_type: "authentication_error".to_string(),
+                    code: Some("unauthorized".to_string()),
+                },
+            }),
+        )
+            .into_response()),
+    }
+}
+
+/// Format chunks as a `text/event-stream` body. The runtime currently collects
+/// chunks before responding; true incremental streaming arrives with providers
+/// that support token-level streaming.
+fn sse_response(chunks: &[ChatCompletionChunk]) -> Response {
+    let mut body = String::new();
+    for chunk in chunks {
+        if let Ok(json) = serde_json::to_string(chunk) {
+            body.push_str("data: ");
+            body.push_str(&json);
+            body.push_str("\n\n");
+        }
+    }
+    body.push_str("data: [DONE]\n\n");
+    (
+        StatusCode::OK,
+        [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+        body,
+    )
+        .into_response()
+}
+
+/// Map a `WebGateError` onto an OpenAI-style error envelope and status code.
+fn error_response(e: &WebGateError) -> Response {
+    let (status, code) = match e {
+        WebGateError::BackendNotConfigured(_) => {
+            (StatusCode::SERVICE_UNAVAILABLE, "provider_not_configured")
+        }
+        WebGateError::InvalidRequest(_) => (StatusCode::BAD_REQUEST, "invalid_request"),
+        WebGateError::PolicyDenied(_) => (StatusCode::FORBIDDEN, "policy_denied"),
+        WebGateError::Timeout(_) => (StatusCode::GATEWAY_TIMEOUT, "timeout"),
+        WebGateError::CompletionUnknown(_) => (StatusCode::CONFLICT, "completion_unknown"),
+        _ => (StatusCode::INTERNAL_SERVER_ERROR, "server_error"),
+    };
+    let body = OpenAiErrorEnvelope {
+        error: OpenAiError {
+            message: e.to_string(),
+            error_type: "server_error".to_string(),
+            code: Some(code.to_string()),
+        },
+    };
+    (status, Json(body)).into_response()
+}
+
+fn now_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -194,13 +525,47 @@ mod tests {
     use super::*;
     use axum::body::{Body, to_bytes};
     use axum::http::Request;
-    use axum::http::StatusCode;
+    use std::time::Duration;
     use tower::ServiceExt;
-    use webgate_core::ChatMessage;
+    use webgate_connectors::ConnectorRegistry;
+    use webgate_core::{ChatMessage, OpenAiErrorEnvelope};
+    use webgate_providers::ProviderRegistry;
+    use webgate_runtime::{RuntimeLimits, Scheduler};
+
+    fn test_runtime() -> WebGateRuntime {
+        WebGateRuntime::new(
+            ProviderRegistry::new(),
+            ConnectorRegistry::new(),
+            Scheduler::new(RuntimeLimits::new(4, 4, 4), Duration::from_secs(30)),
+            None,
+        )
+    }
+
+    fn test_config() -> ApiConfig {
+        ApiConfig::default()
+    }
+
+    fn chat_request(model: &str) -> ChatCompletionRequest {
+        ChatCompletionRequest {
+            model: model.to_string(),
+            messages: vec![ChatMessage {
+                role: "user".to_string(),
+                content: serde_json::json!("hello"),
+            }],
+            stream: false,
+            temperature: None,
+            top_p: None,
+            max_tokens: None,
+            max_completion_tokens: None,
+            stop: None,
+            n: None,
+            user: None,
+        }
+    }
 
     #[tokio::test]
     async fn health_returns_ok() {
-        let app = router();
+        let app = router(test_runtime(), test_config());
         let req = Request::builder()
             .uri("/health")
             .body(Body::empty())
@@ -215,7 +580,7 @@ mod tests {
 
     #[tokio::test]
     async fn models_returns_empty_list() {
-        let app = router();
+        let app = router(test_runtime(), test_config());
         let req = Request::builder()
             .uri("/v1/models")
             .body(Body::empty())
@@ -230,42 +595,144 @@ mod tests {
 
     #[tokio::test]
     async fn chat_returns_provider_not_configured() {
-        let app = router();
-        let request = ChatCompletionRequest {
-            model: "test-model".to_string(),
-            messages: vec![ChatMessage {
-                role: "user".to_string(),
-                content: serde_json::json!("hello"),
-            }],
-            stream: false,
-            temperature: None,
-            top_p: None,
-            max_tokens: None,
-            max_completion_tokens: None,
-            stop: None,
-            n: None,
-            user: None,
-        };
+        let app = router(test_runtime(), test_config());
         let req = Request::builder()
             .method("POST")
             .uri("/v1/chat/completions")
             .header("content-type", "application/json")
-            .body(Body::from(serde_json::to_vec(&request).unwrap()))
+            .body(Body::from(
+                serde_json::to_vec(&chat_request("test-model")).unwrap(),
+            ))
+            .unwrap();
+        let res = app.oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let bytes = to_bytes(res.into_body(), 1024).await.unwrap();
+        let envelope: OpenAiErrorEnvelope = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(envelope.error.error_type, "server_error");
+        assert_eq!(
+            envelope.error.code.as_deref(),
+            Some("provider_not_configured")
+        );
+        assert!(envelope.error.message.contains("test-model"));
+    }
+
+    #[tokio::test]
+    async fn auth_rejects_missing_token() {
+        let config = ApiConfig {
+            auth_token: Some("secret".to_string()),
+            egress: EgressPolicy::default(),
+        };
+        let app = router(test_runtime(), config);
+        let req = Request::builder()
+            .uri("/v1/models")
+            .body(Body::empty())
+            .unwrap();
+        let res = app.oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn auth_accepts_valid_token() {
+        let config = ApiConfig {
+            auth_token: Some("secret".to_string()),
+            egress: EgressPolicy::default(),
+        };
+        let app = router(test_runtime(), config);
+        let req = Request::builder()
+            .uri("/v1/models")
+            .header("authorization", "Bearer secret")
+            .body(Body::empty())
             .unwrap();
         let res = app.oneshot(req).await.unwrap();
         assert_eq!(res.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn health_is_public_even_with_auth() {
+        let config = ApiConfig {
+            auth_token: Some("secret".to_string()),
+            egress: EgressPolicy::default(),
+        };
+        let app = router(test_runtime(), config);
+        let req = Request::builder()
+            .uri("/health")
+            .body(Body::empty())
+            .unwrap();
+        let res = app.oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn fetch_rejects_ssrf_target() {
+        let app = router(test_runtime(), test_config());
+        let req = Request::builder()
+            .method("POST")
+            .uri("/v1/fetch")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::to_vec(&FetchRequest {
+                    connector: "github".to_string(),
+                    url: "http://127.0.0.1/admin".to_string(),
+                })
+                .unwrap(),
+            ))
+            .unwrap();
+        let res = app.oneshot(req).await.unwrap();
+        // Loopback is rejected by the default egress policy (PolicyDenied).
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
         let bytes = to_bytes(res.into_body(), 1024).await.unwrap();
-        let response: webgate_core::ChatCompletionResponse =
-            serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(response.model, "test-model");
-        assert_eq!(response.choices.len(), 1);
-        assert!(
-            response.choices[0]
-                .message
-                .content
-                .as_str()
-                .unwrap()
-                .contains("Provider not configured")
-        );
+        let envelope: OpenAiErrorEnvelope = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(envelope.error.code.as_deref(), Some("policy_denied"));
+    }
+
+    #[tokio::test]
+    async fn audit_endpoint_requires_auth_when_token_configured() {
+        let config = ApiConfig {
+            auth_token: Some("secret".to_string()),
+            ..ApiConfig::default()
+        };
+        let app = router(test_runtime(), config);
+        let req = Request::builder()
+            .uri("/v1/audit")
+            .body(Body::empty())
+            .unwrap();
+        let res = app.oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn audit_endpoint_records_denied_operations() {
+        let app = router(test_runtime(), test_config());
+        let req = Request::builder()
+            .method("POST")
+            .uri("/v1/fetch")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::to_vec(&FetchRequest {
+                    connector: "github".to_string(),
+                    url: "http://127.0.0.1/admin".to_string(),
+                })
+                .unwrap(),
+            ))
+            .unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+
+        let req = Request::builder()
+            .uri("/v1/audit")
+            .body(Body::empty())
+            .unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let bytes = to_bytes(res.into_body(), 64 * 1024).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let entries = body["entries"].as_array().unwrap();
+        assert!(!entries.is_empty());
+        let entry = &entries[0];
+        assert_eq!(entry["operation"], "fetch");
+        assert_eq!(entry["outcome"], "policy_denied");
+        assert_eq!(entry["policy_decision"], "deny: egress policy");
+        assert_eq!(entry["backend_id"], "github");
+        assert!(entry["request_id"].as_str().is_some());
     }
 }

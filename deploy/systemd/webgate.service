@@ -1,26 +1,31 @@
 [Unit]
-Description=WebGate - Self-hosted web AI gateway and research runtime
+Description=WebGate web AI gateway and research runtime
+Documentation=https://github.com/aliasfoxkde/WebGate
 After=network.target
 
 [Service]
 Type=simple
 User=webgate
 Group=webgate
-WorkingDirectory=/opt/webgate
-ExecStart=/opt/webgate/webgate serve --host 127.0.0.1 --port 8787
+ExecStart=/usr/local/bin/webgate serve --host 127.0.0.1 --port 8787
+# Supply secrets (e.g. WEBGATE_API_TOKEN) via an environment file with tight
+# permissions; never commit it.
+# EnvironmentFile=/etc/webgate/webgate.env
 Restart=on-failure
-RestartSec=5
+RestartSec=3
 
-# Security hardening
+# Hardening: dedicated unprivileged user, read-only base filesystem, no new
+# privileges. Adjust ReadWritePaths to the configured data directory.
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
 ReadWritePaths=/var/lib/webgate
-
-# Resource limits
-MemoryMax=1G
-CPUQuota=200%
+CapabilityBoundingSet=
+LockPersonality=true
+MemoryDenyWriteExecute=false
 
 [Install]
 WantedBy=multi-user.target

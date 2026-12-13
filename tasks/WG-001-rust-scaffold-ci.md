@@ -1,6 +1,6 @@
 # WG-001 — Make the Rust scaffold compile and CI green
 
-Priority: P0 · Status: planned · Scope: first executable vertical slice.
+Priority: P0 · Status: done · Scope: first executable vertical slice.
 
 ## Work
 
@@ -22,3 +22,7 @@ No live provider, browser runtime, external credentials, account-based tests, or
 - cargo test --workspace passes.
 - cargo run -p webgate-cli -- serve starts on loopback.
 - Health/models return valid JSON; chat returns a clear provider-not-configured error without panic.
+
+## Implementation
+
+Workspace compiles; `/health`, `/v1/models`, `/v1/chat/completions` route-tested; fmt/clippy/tests green in CI. See PR #10 (feature/wg-006-018-implementation).

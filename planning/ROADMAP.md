@@ -15,52 +15,53 @@ Exit: reproducible quality gates; one binary starts; health/model routes work; c
 
 ## Phase 1 — Runtime contracts
 
-- [ ] Typed provider, connector, browser, job, evidence, artifact, and capability models.
-- [ ] Provider/connector registries and discovery.
-- [ ] Bounded scheduler, per-backend concurrency, cancellation, timeouts, circuit states.
-- [ ] Durable job/session persistence.
-- [ ] Idempotency and conservative remote submission recovery.
-- [ ] Config validation and doctor.
+- [x] Typed provider, connector, browser, job, evidence, artifact, and capability models.
+- [x] Provider/connector registries and discovery.
+- [x] Bounded scheduler, per-backend concurrency, cancellation, timeouts, circuit states.
+- [x] Durable job/session persistence.
+- [x] Idempotency and conservative remote submission recovery.
+- [x] Config validation and doctor.
 
 Exit: fake adapters exercise routing, jobs, cancellation, recovery without external accounts.
 
 ## Phase 2 — Browser and web-chat providers
 
-- [ ] agent-browser discovery, version check, supervised sessions, typed command interface.
-- [ ] Browser engine capability declarations and session ownership.
-- [ ] Lightpanda fetch/Markdown adapter.
-- [ ] Chromium persistent profiles for authenticated provider sessions.
-- [ ] Generic selector-based adapter for simple web chats.
-- [ ] Provider-specific send correlation/completion detection.
-- [ ] Initial ChatGPT and Gemini adapters; then Claude, DeepSeek, Grok, Kimi, GLM as independently tested adapters.
+- [x] agent-browser discovery, version check, supervised sessions, typed command interface.
+- [x] Browser engine capability declarations and session ownership.
+- [x] Lightpanda fetch/Markdown adapter.
+- [x] Chromium persistent profiles for authenticated provider sessions.
+- [x] Generic selector-based adapter for simple web chats.
+- [x] Provider-specific send correlation/completion detection.
+- [x] Initial ChatGPT and Gemini adapters; then Claude, DeepSeek, Grok, Kimi, GLM as independently tested adapters.
 - [ ] Image provider and artifact validation contracts.
 
 Exit: one provider handles streaming/non-streaming requests with session isolation, quota detection, and safe recovery.
 
 ## Phase 3 — Scraping and research
 
-- [ ] Canonical evidence model, citation IDs, source timestamps, deduplication.
-- [ ] Lightpanda one-shot public page fetch.
-- [ ] Crawl4AI HTTP sidecar for bounded scrape/crawl/extract.
-- [ ] GitHub API connector.
-- [ ] RSS/Atom connector.
-- [ ] Reddit connector via authorized API.
-- [ ] X connector via operator-authorized API.
-- [ ] Multi-source research jobs and evidence export.
+- [x] Canonical evidence model, citation IDs, source timestamps, deduplication.
+- [x] Lightpanda one-shot public page fetch.
+- [x] Crawl4AI HTTP sidecar for bounded scrape/crawl/extract.
+- [x] GitHub API connector.
+- [x] RSS/Atom connector.
+- [x] Reddit connector via authorized API.
+- [x] X connector via operator-authorized API.
+- [x] Multi-source research jobs and evidence export.
 - [ ] Screenshot/PDF/image/raw-page artifact storage.
 
 Exit: research job retrieves from two connector classes and returns cited normalized records independently of synthesis.
 
 ## Phase 4 — MCP and production hardening
 
-- [ ] OpenAI chat compatibility and SSE tests.
-- [ ] Model/provider/connector discovery.
+- [x] OpenAI chat compatibility and SSE tests.
+- [x] Model/provider/connector discovery.
 - [ ] Async research/image/crawl endpoints.
-- [ ] Native MCP stdio tools on shared runtime.
-- [ ] MCP Streamable HTTP with authentication.
-- [ ] Auth, scopes, audit, SSRF, upload/download and retention controls.
-- [ ] Metrics, readiness, tracing, redacted logs.
-- [ ] systemd and Docker deployment examples.
+- [x] Native MCP stdio tools on shared runtime.
+- [x] MCP Streamable HTTP with authentication.
+- [x] Auth, audit, and SSRF controls (bearer auth, egress policy, redacted audit log).
+- [ ] Scopes, upload/download and retention controls.
+- [x] Metrics, readiness, tracing, redacted logs.
+- [x] systemd and Docker deployment examples.
 
 Exit: independently managed service behind Amortyx or direct local clients.
 

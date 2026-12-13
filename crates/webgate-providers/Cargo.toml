@@ -11,5 +11,5 @@ serde.workspace = true
 webgate-core = { path = "../webgate-core" }
 serde_json.workspace = true
 parking_lot = "0.12"
+tokio.workspace = true
 webgate-browser = { path = "../webgate-browser" }
-uuid = { workspace = true }

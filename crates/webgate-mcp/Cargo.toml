@@ -1,0 +1,23 @@
+[package]
+name = "webgate-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+url.workspace = true
+uuid.workspace = true
+webgate-connectors = { path = "../webgate-connectors" }
+webgate-core = { path = "../webgate-core" }
+webgate-runtime = { path = "../webgate-runtime" }
+axum.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+webgate-providers = { path = "../webgate-providers" }

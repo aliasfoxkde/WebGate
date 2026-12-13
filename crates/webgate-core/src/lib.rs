@@ -4,6 +4,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 
+pub mod audit;
+pub mod evidence;
+pub mod policy;
+
 #[derive(Debug, Error)]
 pub enum WebGateError {
     #[error("unsupported capability: {0}")]
@@ -20,8 +24,6 @@ pub enum WebGateError {
     InvalidRequest(String),
     #[error("upstream error: {0}")]
     Upstream(String),
-    #[error("internal error: {0}")]
-    Internal(String),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -45,6 +47,64 @@ pub struct ChatCompletionRequest {
     pub user: Option<String>,
 }
 
+/// One streamed delta in an OpenAI-compatible chat completion stream.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ChatCompletionChunk {
+    pub id: String,
+    pub object: String,
+    pub created: u64,
+    pub model: String,
+    pub choices: Vec<ChunkChoice>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ChunkChoice {
+    pub index: u32,
+    pub delta: ChunkDelta,
+    pub finish_reason: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ChunkDelta {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
+}
+
+impl ChatCompletionChunk {
+    /// Build a single chunk carrying `content` (and optionally `role`).
+    pub fn delta(
+        id: &str,
+        model: &str,
+        role: Option<&str>,
+        content: Option<&str>,
+        finish_reason: Option<&str>,
+    ) -> Self {
+        Self {
+            id: id.to_string(),
+            object: "chat.completion.chunk".to_string(),
+            created: now_unix_secs(),
+            model: model.to_string(),
+            choices: vec![ChunkChoice {
+                index: 0,
+                delta: ChunkDelta {
+                    role: role.map(str::to_string),
+                    content: content.map(str::to_string),
+                },
+                finish_reason: finish_reason.map(str::to_string),
+            }],
+        }
+    }
+}
+
+fn now_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ModelObject {
     pub id: String,
@@ -57,46 +117,6 @@ pub struct ModelObject {
 pub struct ModelListResponse {
     pub object: String,
     pub data: Vec<ModelObject>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Usage {
-    pub prompt_tokens: u32,
-    pub completion_tokens: u32,
-    pub total_tokens: u32,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct ChatCompletionChoice {
-    pub index: u32,
-    pub message: ChatMessage,
-    pub finish_reason: Option<String>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct ChatCompletionResponse {
-    pub id: String,
-    pub object: String,
-    pub created: u64,
-    pub model: String,
-    pub choices: Vec<ChatCompletionChoice>,
-    pub usage: Option<Usage>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct ChatCompletionChunkChoice {
-    pub index: u32,
-    pub delta: ChatMessage,
-    pub finish_reason: Option<String>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct ChatCompletionChunk {
-    pub id: String,
-    pub object: String,
-    pub created: u64,
-    pub model: String,
-    pub choices: Vec<ChatCompletionChunkChoice>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

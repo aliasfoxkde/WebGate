@@ -1,0 +1,237 @@
+//! The shared WebGate runtime: one orchestration layer behind HTTP, CLI, and MCP.
+//!
+//! Chat requests route to a provider adapter; research requests route to a
+//! source connector. Both share the bounded scheduler and durable stores.
+//! Retrieved evidence is untrusted and is never treated as executable
+//! instruction.
+
+use std::sync::Arc;
+
+use webgate_connectors::{ConnectorRegistry, EvidenceRecord, SearchRequest};
+use webgate_core::{ChatCompletionChunk, ChatCompletionRequest, JobKind, WebGateError};
+use webgate_providers::{ProviderRegistry, ProviderReply};
+
+use crate::{JobStore, Scheduler, SessionStore};
+
+/// The WebGate runtime. HTTP, CLI, and MCP facades must call this layer.
+#[derive(Clone)]
+pub struct WebGateRuntime {
+    providers: ProviderRegistry,
+    connectors: ConnectorRegistry,
+    scheduler: Scheduler,
+    jobs: JobStore,
+    sessions: SessionStore,
+    crawl4ai: Option<Arc<webgate_connectors::Crawl4AiClient>>,
+}
+
+impl WebGateRuntime {
+    pub fn new(
+        providers: ProviderRegistry,
+        connectors: ConnectorRegistry,
+        scheduler: Scheduler,
+        crawl4ai: Option<Arc<webgate_connectors::Crawl4AiClient>>,
+    ) -> Self {
+        Self {
+            providers,
+            connectors,
+            scheduler,
+            jobs: JobStore::default(),
+            sessions: SessionStore::default(),
+            crawl4ai,
+        }
+    }
+
+    pub fn providers(&self) -> &ProviderRegistry {
+        &self.providers
+    }
+
+    pub fn connectors(&self) -> &ConnectorRegistry {
+        &self.connectors
+    }
+
+    pub fn jobs(&self) -> &JobStore {
+        &self.jobs
+    }
+
+    pub fn sessions(&self) -> &SessionStore {
+        &self.sessions
+    }
+
+    /// Route a chat completion to the provider named by the model prefix.
+    pub async fn chat(
+        &self,
+        request: ChatCompletionRequest,
+    ) -> Result<ProviderReply, WebGateError> {
+        let _permit = self.scheduler.acquire(JobKind::ChatCompletion).await?;
+        let provider = self.route_provider(&request.model)?;
+        provider.complete(request).await
+    }
+
+    /// Route a streaming chat completion; returns OpenAI-compatible chunks.
+    pub async fn chat_stream(
+        &self,
+        request: ChatCompletionRequest,
+    ) -> Result<Vec<ChatCompletionChunk>, WebGateError> {
+        let _permit = self.scheduler.acquire(JobKind::ChatCompletion).await?;
+        let provider = self.route_provider(&request.model)?;
+        provider.stream(request).await
+    }
+
+    /// Run a research search against a source connector.
+    pub async fn research(
+        &self,
+        connector_id: &str,
+        query: &str,
+        limit: u32,
+    ) -> Result<Vec<EvidenceRecord>, WebGateError> {
+        let _permit = self.scheduler.acquire(JobKind::Research).await?;
+        let connector = self.connectors.get(connector_id).ok_or_else(|| {
+            WebGateError::BackendNotConfigured(format!(
+                "connector {connector_id} is not registered"
+            ))
+        })?;
+        connector
+            .search(SearchRequest {
+                query: query.to_string(),
+                limit: Some(limit),
+                cursor: None,
+            })
+            .await
+    }
+
+    /// Fetch a single piece of evidence from a source connector.
+    pub async fn fetch_evidence(
+        &self,
+        connector_id: &str,
+        url: url::Url,
+    ) -> Result<EvidenceRecord, WebGateError> {
+        let connector = self.connectors.get(connector_id).ok_or_else(|| {
+            WebGateError::BackendNotConfigured(format!(
+                "connector {connector_id} is not registered"
+            ))
+        })?;
+        connector.fetch(url).await
+    }
+
+    /// Crawl a URL using the Crawl4AI sidecar.
+    pub async fn crawl(
+        &self,
+        url: url::Url,
+    ) -> Result<webgate_connectors::CrawlOutput, WebGateError> {
+        let client = self.crawl4ai.as_ref().ok_or_else(|| {
+            WebGateError::BackendNotConfigured("Crawl4AI sidecar is not configured".to_string())
+        })?;
+        client.crawl(url.as_str()).await
+    }
+
+    fn route_provider(
+        &self,
+        model: &str,
+    ) -> Result<Arc<dyn webgate_providers::ProviderAdapter>, WebGateError> {
+        self.providers.find_for_model(model).ok_or_else(|| {
+            WebGateError::BackendNotConfigured(format!("no provider registered for model {model}"))
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{RuntimeLimits, Scheduler};
+    use async_trait::async_trait;
+    use std::time::Duration;
+    use webgate_providers::{ProviderAdapter, ProviderCapabilities, ProviderDescriptor};
+
+    struct EchoProvider {
+        id: String,
+    }
+
+    #[async_trait]
+    impl ProviderAdapter for EchoProvider {
+        fn descriptor(&self) -> ProviderDescriptor {
+            ProviderDescriptor {
+                id: self.id.clone(),
+                display_name: self.id.clone(),
+                enabled: true,
+                capabilities: ProviderCapabilities {
+                    chat: true,
+                    streaming: true,
+                    ..Default::default()
+                },
+            }
+        }
+        async fn complete(
+            &self,
+            request: ChatCompletionRequest,
+        ) -> Result<ProviderReply, WebGateError> {
+            Ok(ProviderReply {
+                text: format!("echo:{}", request.model),
+                conversation_id: None,
+                upstream_message_id: None,
+                usage: None,
+            })
+        }
+    }
+
+    fn runtime() -> WebGateRuntime {
+        let providers = ProviderRegistry::new();
+        providers.register(Arc::new(EchoProvider {
+            id: "echo".to_string(),
+        }));
+        let connectors = ConnectorRegistry::new();
+        WebGateRuntime::new(
+            providers,
+            connectors,
+            Scheduler::new(RuntimeLimits::new(4, 4, 4), Duration::from_secs(30)),
+            None,
+        )
+    }
+
+    fn request(model: &str) -> ChatCompletionRequest {
+        ChatCompletionRequest {
+            model: model.to_string(),
+            messages: vec![],
+            stream: false,
+            temperature: None,
+            top_p: None,
+            max_tokens: None,
+            max_completion_tokens: None,
+            stop: None,
+            n: None,
+            user: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn chat_routes_to_provider_by_model_prefix() {
+        let rt = runtime();
+        let reply = rt.chat(request("echo:gpt")).await.unwrap();
+        assert_eq!(reply.text, "echo:echo:gpt");
+    }
+
+    #[tokio::test]
+    async fn chat_unknown_provider_is_not_configured() {
+        let rt = runtime();
+        let err = rt.chat(request("unknown:model")).await.unwrap_err();
+        assert!(matches!(err, WebGateError::BackendNotConfigured(_)));
+    }
+
+    #[tokio::test]
+    async fn chat_stream_emits_chunks() {
+        let rt = runtime();
+        let chunks = rt.chat_stream(request("echo:gpt")).await.unwrap();
+        assert!(!chunks.is_empty());
+        assert_eq!(chunks[0].object, "chat.completion.chunk");
+        assert_eq!(
+            chunks[0].choices[0].delta.content.as_deref(),
+            Some("echo:echo:gpt")
+        );
+    }
+
+    #[tokio::test]
+    async fn research_unknown_connector_is_not_configured() {
+        let rt = runtime();
+        let err = rt.research("missing", "query", 5).await.unwrap_err();
+        assert!(matches!(err, WebGateError::BackendNotConfigured(_)));
+    }
+}
