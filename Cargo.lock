@@ -1674,6 +1674,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "serde",
+ "tokio",
  "url",
  "webgate-core",
 ]
@@ -1689,6 +1690,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "webgate-api",
+ "webgate-browser",
  "webgate-connectors",
  "webgate-core",
  "webgate-mcp",
@@ -1761,6 +1763,7 @@ dependencies = [
  "async-trait",
  "chrono",
  "parking_lot",
+ "serde",
  "serde_json",
  "tokio",
  "url",

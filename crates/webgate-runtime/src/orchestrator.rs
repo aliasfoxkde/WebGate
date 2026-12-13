@@ -41,6 +41,24 @@ impl WebGateRuntime {
         }
     }
 
+    /// Create a runtime with a pre-configured job store (e.g., file-backed).
+    pub fn new_with_job_store(
+        providers: ProviderRegistry,
+        connectors: ConnectorRegistry,
+        scheduler: Scheduler,
+        crawl4ai: Option<Arc<webgate_connectors::Crawl4AiClient>>,
+        jobs: JobStore,
+    ) -> Self {
+        Self {
+            providers,
+            connectors,
+            scheduler,
+            jobs,
+            sessions: SessionStore::default(),
+            crawl4ai,
+        }
+    }
+
     pub fn providers(&self) -> &ProviderRegistry {
         &self.providers
     }
