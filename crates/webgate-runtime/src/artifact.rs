@@ -110,9 +110,9 @@ impl ArtifactStore {
     /// Delete an artifact by ID.
     pub async fn delete(&self, artifact_id: &str) -> Result<(), WebGateError> {
         let path = self.base_dir.join(artifact_id);
-        tokio::fs::remove_file(&path)
-            .await
-            .map_err(|_| WebGateError::InvalidRequest(format!("artifact not found: {artifact_id}")))?;
+        tokio::fs::remove_file(&path).await.map_err(|_| {
+            WebGateError::InvalidRequest(format!("artifact not found: {artifact_id}"))
+        })?;
         self.index.write().await.remove(artifact_id);
         Ok(())
     }

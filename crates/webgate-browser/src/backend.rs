@@ -99,21 +99,14 @@ impl BrowserBackend for AgentBrowserBackend {
             .map_err(|e| WebGateError::Upstream(format!("backend task failed: {e}")))?
     }
 
-    async fn fill(
-        &self,
-        session_id: &str,
-        selector: &str,
-        text: &str,
-    ) -> Result<(), WebGateError> {
+    async fn fill(&self, session_id: &str, selector: &str, text: &str) -> Result<(), WebGateError> {
         let supervisor = self.supervisor.clone();
         let session_id = session_id.to_string();
         let selector = selector.to_string();
         let text = text.to_string();
-        tokio::task::spawn_blocking(move || {
-            supervisor.type_text(&session_id, &selector, &text)
-        })
-        .await
-        .map_err(|e| WebGateError::Upstream(format!("backend task failed: {e}")))?
+        tokio::task::spawn_blocking(move || supervisor.type_text(&session_id, &selector, &text))
+            .await
+            .map_err(|e| WebGateError::Upstream(format!("backend task failed: {e}")))?
     }
 
     async fn click(&self, session_id: &str, selector: &str) -> Result<(), WebGateError> {
@@ -134,11 +127,9 @@ impl BrowserBackend for AgentBrowserBackend {
         let supervisor = self.supervisor.clone();
         let session_id = session_id.to_string();
         let selector = selector.to_string();
-        tokio::task::spawn_blocking(move || {
-            supervisor.wait_for(&session_id, &selector, timeout)
-        })
-        .await
-        .map_err(|e| WebGateError::Upstream(format!("backend task failed: {e}")))?
+        tokio::task::spawn_blocking(move || supervisor.wait_for(&session_id, &selector, timeout))
+            .await
+            .map_err(|e| WebGateError::Upstream(format!("backend task failed: {e}")))?
     }
 }
 

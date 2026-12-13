@@ -7,15 +7,15 @@ use std::time::Duration;
 use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
 use webgate_api::ApiConfig;
-use webgate_browser::{AgentBrowserBackend, AgentBrowserConfig, AgentBrowserSupervisor, SystemProcessRunner};
+use webgate_browser::{
+    AgentBrowserBackend, AgentBrowserConfig, AgentBrowserSupervisor, SystemProcessRunner,
+};
 use webgate_connectors::{
-    ConnectorRegistry, Crawl4AiClient, Crawl4AiConfig, GitHubConfig, GitHubConnector,
-    RedditConfig, RedditConnector, ReqwestClient, RssConfig, RssConnector, XConfig, XConnector,
+    ConnectorRegistry, Crawl4AiClient, Crawl4AiConfig, GitHubConfig, GitHubConnector, RedditConfig,
+    RedditConnector, ReqwestClient, RssConfig, RssConnector, XConfig, XConnector,
 };
 use webgate_core::policy::EgressPolicy;
-use webgate_providers::{
-    GenericWebChatAdapter, ProviderRegistry, WebChatConfig, builtin_presets,
-};
+use webgate_providers::{GenericWebChatAdapter, ProviderRegistry, WebChatConfig, builtin_presets};
 use webgate_runtime::{JobStore, RuntimeLimits, Scheduler, WebGateRuntime};
 
 #[derive(Debug, Parser)]
@@ -124,8 +124,7 @@ fn build_runtime() -> WebGateRuntime {
         });
 
     // --- Web-chat providers ---
-    let webchat_enabled = std::env::var("WEBGATE_WEBCHAT_PROVIDERS")
-        .unwrap_or_default();
+    let webchat_enabled = std::env::var("WEBGATE_WEBCHAT_PROVIDERS").unwrap_or_default();
     if !webchat_enabled.is_empty() {
         let backend = build_browser_backend();
         if let Some(backend) = backend {
@@ -156,7 +155,6 @@ fn build_runtime() -> WebGateRuntime {
     WebGateRuntime::new_with_job_store(providers, connectors, scheduler, crawl4ai, jobs)
 }
 
-
 fn build_browser_backend() -> Option<Arc<dyn webgate_browser::BrowserBackend>> {
     let command = std::env::var("WEBGATE_AGENT_BROWSER_BIN")
         .ok()
@@ -173,7 +171,10 @@ fn build_browser_backend() -> Option<Arc<dyn webgate_browser::BrowserBackend>> {
             .filter(|s| !s.is_empty()),
     };
 
-    let supervisor = Arc::new(AgentBrowserSupervisor::new(config, Arc::new(SystemProcessRunner)));
+    let supervisor = Arc::new(AgentBrowserSupervisor::new(
+        config,
+        Arc::new(SystemProcessRunner),
+    ));
     Some(Arc::new(AgentBrowserBackend::new(supervisor)))
 }
 
@@ -244,8 +245,11 @@ fn doctor() {
 
     match std::env::var("WEBGATE_AGENT_BROWSER_BIN") {
         Ok(bin) if !bin.is_empty() => {
-            println!("  agent-browser: {} (webchat providers: {})", bin,
-                std::env::var("WEBGATE_WEBCHAT_PROVIDERS").unwrap_or_default());
+            println!(
+                "  agent-browser: {} (webchat providers: {})",
+                bin,
+                std::env::var("WEBGATE_WEBCHAT_PROVIDERS").unwrap_or_default()
+            );
         }
         _ => println!("  agent-browser: not configured (set WEBGATE_AGENT_BROWSER_BIN)"),
     }
