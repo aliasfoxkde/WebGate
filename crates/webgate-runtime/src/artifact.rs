@@ -66,7 +66,7 @@ impl ArtifactStore {
             .map_err(|e| WebGateError::Upstream(format!("artifact write failed: {e}")))?;
 
         let meta = ArtifactMeta {
-            artifact_id: artifact_id.clone(),
+            artifact_id,
             job_id,
             kind,
             filename: filename.to_string(),
