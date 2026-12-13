@@ -21,7 +21,7 @@ use webgate_core::{
 use webgate_runtime::WebGateRuntime;
 
 /// Configuration for the HTTP facade.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct ApiConfig {
     /// Optional bearer token. When set, every route except `/health` requires
     /// `Authorization: Bearer <token>`. When `None`, auth is disabled, which is
@@ -29,6 +29,19 @@ pub struct ApiConfig {
     pub auth_token: Option<String>,
     /// Egress policy applied to URL-fetching endpoints.
     pub egress: EgressPolicy,
+    /// Maximum accepted request body size in bytes. Requests larger than this
+    /// are rejected with 413 before the body is fully buffered.
+    pub max_request_bytes: usize,
+}
+
+impl Default for ApiConfig {
+    fn default() -> Self {
+        Self {
+            auth_token: None,
+            egress: EgressPolicy::default(),
+            max_request_bytes: 16 * 1024 * 1024,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -36,6 +49,42 @@ struct ApiState {
     runtime: WebGateRuntime,
     config: ApiConfig,
     audit: AuditLog,
+    rate_limiter: RateLimiter,
+}
+
+/// Simple fixed-window rate limiter. Tracks request counts per second.
+#[derive(Clone)]
+struct RateLimiter {
+    max_per_second: u32,
+    counter: std::sync::Arc<std::sync::Mutex<(u64, u32)>>,
+}
+
+impl RateLimiter {
+    fn new(max_per_second: u32) -> Self {
+        Self {
+            max_per_second,
+            counter: std::sync::Arc::new(std::sync::Mutex::new((0, 0))),
+        }
+    }
+
+    /// Returns true if the request is allowed, false if rate-limited.
+    fn allow(&self) -> bool {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let mut guard = self.counter.lock().unwrap();
+        let (window_start, count) = &mut *guard;
+        if now != *window_start {
+            *window_start = now;
+            *count = 0;
+        }
+        if *count >= self.max_per_second {
+            return false;
+        }
+        *count += 1;
+        true
+    }
 }
 
 impl ApiState {
@@ -68,10 +117,12 @@ impl ApiState {
 
 /// Build the HTTP router over the shared runtime.
 pub fn router(runtime: WebGateRuntime, config: ApiConfig) -> Router {
+    let max_request_bytes = config.max_request_bytes;
     let state = ApiState {
         runtime,
         config,
         audit: AuditLog::new(1024),
+        rate_limiter: RateLimiter::new(60),
     };
     Router::new()
         .route("/health", get(health))
@@ -83,6 +134,9 @@ pub fn router(runtime: WebGateRuntime, config: ApiConfig) -> Router {
         .route("/v1/fetch", post(fetch))
         .route("/v1/crawl", post(crawl))
         .route("/v1/audit", get(audit_entries))
+        .route("/v1/jobs", get(list_jobs))
+        .route("/v1/jobs/{id}", get(get_job))
+        .layer(axum::extract::DefaultBodyLimit::max(max_request_bytes))
         .with_state(state)
 }
 
@@ -185,6 +239,19 @@ async fn chat_completions(
         );
         return resp;
     }
+    if !state.rate_limiter.allow() {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(OpenAiErrorEnvelope {
+                error: OpenAiError {
+                    message: "rate limit exceeded".to_string(),
+                    error_type: "rate_limit_error".to_string(),
+                    code: Some("rate_limit_exceeded".to_string()),
+                },
+            }),
+        )
+            .into_response();
+    }
     let model = request.model.clone();
     tracing::debug!(model = %model, stream = request.stream, "chat completion request");
     let result = if request.stream {
@@ -251,6 +318,19 @@ async fn research(
         );
         return resp;
     }
+    if !state.rate_limiter.allow() {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(OpenAiErrorEnvelope {
+                error: OpenAiError {
+                    message: "rate limit exceeded".to_string(),
+                    error_type: "rate_limit_error".to_string(),
+                    code: Some("rate_limit_exceeded".to_string()),
+                },
+            }),
+        )
+            .into_response();
+    }
     let limit = req.limit.unwrap_or(10);
     tracing::debug!(connector = %req.connector, query = %req.query, limit = limit, "research request");
     match state
@@ -298,6 +378,19 @@ async fn fetch(
             "deny: unauthorized",
         );
         return resp;
+    }
+    if !state.rate_limiter.allow() {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(OpenAiErrorEnvelope {
+                error: OpenAiError {
+                    message: "rate limit exceeded".to_string(),
+                    error_type: "rate_limit_error".to_string(),
+                    code: Some("rate_limit_exceeded".to_string()),
+                },
+            }),
+        )
+            .into_response();
     }
     let safe_url = redact_url(&req.url);
     tracing::debug!(connector = %req.connector, url = %safe_url, "fetch request");
@@ -369,6 +462,19 @@ async fn crawl(
             "deny: unauthorized",
         );
         return resp;
+    }
+    if !state.rate_limiter.allow() {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(OpenAiErrorEnvelope {
+                error: OpenAiError {
+                    message: "rate limit exceeded".to_string(),
+                    error_type: "rate_limit_error".to_string(),
+                    code: Some("rate_limit_exceeded".to_string()),
+                },
+            }),
+        )
+            .into_response();
     }
     let safe_url = redact_url(&req.url);
     tracing::debug!(url = %safe_url, "crawl request");
@@ -455,7 +561,7 @@ fn ensure_authorized(headers: &HeaderMap, config: &ApiConfig) -> Result<(), Resp
         .and_then(|v| v.strip_prefix("Bearer "))
         .map(str::trim);
     match provided {
-        Some(token) if token == expected => Ok(()),
+        Some(token) if webgate_core::constant_time_eq(token, expected) => Ok(()),
         _ => Err((
             StatusCode::UNAUTHORIZED,
             Json(OpenAiErrorEnvelope {
@@ -520,6 +626,56 @@ fn now_unix_secs() -> u64 {
         .unwrap_or(0)
 }
 
+/// List all jobs in the store.
+async fn list_jobs(State(state): State<ApiState>, headers: HeaderMap) -> Response {
+    if let Err(resp) = ensure_authorized(&headers, &state.config) {
+        return resp;
+    }
+    let jobs = state.runtime.jobs().list();
+    Json(serde_json::json!({ "jobs": jobs })).into_response()
+}
+
+/// Get a single job by id.
+async fn get_job(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Response {
+    if let Err(resp) = ensure_authorized(&headers, &state.config) {
+        return resp;
+    }
+    let job_id = match uuid::Uuid::parse_str(&id) {
+        Ok(id) => id,
+        Err(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(OpenAiErrorEnvelope {
+                    error: OpenAiError {
+                        message: "invalid job id".to_string(),
+                        error_type: "invalid_request_error".to_string(),
+                        code: Some("invalid_job_id".to_string()),
+                    },
+                }),
+            )
+                .into_response();
+        }
+    };
+    match state.runtime.jobs().get(job_id) {
+        Some(job) => Json(serde_json::json!({ "job": job })).into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(OpenAiErrorEnvelope {
+                error: OpenAiError {
+                    message: format!("job {id} not found"),
+                    error_type: "invalid_request_error".to_string(),
+                    code: Some("job_not_found".to_string()),
+                },
+            }),
+        )
+            .into_response(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -542,7 +698,10 @@ mod tests {
     }
 
     fn test_config() -> ApiConfig {
-        ApiConfig::default()
+        ApiConfig {
+            max_request_bytes: 1024 * 1024,
+            ..Default::default()
+        }
     }
 
     fn chat_request(model: &str) -> ChatCompletionRequest {
@@ -621,6 +780,7 @@ mod tests {
         let config = ApiConfig {
             auth_token: Some("secret".to_string()),
             egress: EgressPolicy::default(),
+            max_request_bytes: 1024 * 1024,
         };
         let app = router(test_runtime(), config);
         let req = Request::builder()
@@ -636,6 +796,7 @@ mod tests {
         let config = ApiConfig {
             auth_token: Some("secret".to_string()),
             egress: EgressPolicy::default(),
+            max_request_bytes: 1024 * 1024,
         };
         let app = router(test_runtime(), config);
         let req = Request::builder()
@@ -652,6 +813,7 @@ mod tests {
         let config = ApiConfig {
             auth_token: Some("secret".to_string()),
             egress: EgressPolicy::default(),
+            max_request_bytes: 1024 * 1024,
         };
         let app = router(test_runtime(), config);
         let req = Request::builder()

@@ -1,6 +1,7 @@
 use anyhow::Result;
 use axum::serve;
 use clap::{Parser, Subcommand};
+use serde::Deserialize;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -51,102 +52,240 @@ enum Command {
     Doctor,
 }
 
-/// Build the shared runtime. Connectors and providers are registered from
-/// environment variables; unconfigured capabilities report not-configured
-/// rather than fabricated results.
-fn build_runtime() -> WebGateRuntime {
+// ---------------------------------------------------------------------------
+// Configuration file (config/webgate.toml, override with WEBGATE_CONFIG).
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct FileConfig {
+    server: ServerConfig,
+    logging: LoggingConfig,
+    browser: BrowserFileConfig,
+    crawl4ai: Crawl4AiFileConfig,
+    connectors: ConnectorsFileConfig,
+    providers: ProvidersFileConfig,
+    storage: StorageFileConfig,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default)]
+struct ServerConfig {
+    host: String,
+    port: u16,
+    request_timeout_seconds: u64,
+    max_request_bytes: usize,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            host: "127.0.0.1".to_string(),
+            port: 8787,
+            request_timeout_seconds: 180,
+            max_request_bytes: 16 * 1024 * 1024,
+        }
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct LoggingConfig {
+    level: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default)]
+struct BrowserFileConfig {
+    automation_command: String,
+    lightpanda_command: String,
+    headless: bool,
+    session_root: String,
+    max_sessions: usize,
+    operation_timeout_seconds: u64,
+}
+
+impl Default for BrowserFileConfig {
+    fn default() -> Self {
+        Self {
+            automation_command: "agent-browser".to_string(),
+            lightpanda_command: "lightpanda".to_string(),
+            headless: true,
+            session_root: "./data/browser-sessions".to_string(),
+            max_sessions: 4,
+            operation_timeout_seconds: 120,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default)]
+struct Crawl4AiFileConfig {
+    enabled: bool,
+    base_url: String,
+}
+
+impl Default for Crawl4AiFileConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            base_url: "http://127.0.0.1:11235".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct ConnectorsFileConfig {
+    enabled: Vec<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct ProvidersFileConfig {
+    enabled: Vec<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct StorageFileConfig {
+    database_url: String,
+    artifact_root: String,
+}
+
+/// Load the config file. Returns defaults when no file is present.
+fn load_config() -> FileConfig {
+    let path =
+        std::env::var("WEBGATE_CONFIG").unwrap_or_else(|_| "config/webgate.toml".to_string());
+    match std::fs::read_to_string(&path) {
+        Ok(text) => toml::from_str(&text).unwrap_or_else(|e| {
+            eprintln!("warning: failed to parse {path}: {e}; using defaults");
+            FileConfig::default()
+        }),
+        Err(_) => FileConfig::default(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Runtime construction
+// ---------------------------------------------------------------------------
+
+/// Build the shared runtime from the config file and environment.
+///
+/// Provider presets and connectors are registered only when enabled in the
+/// config; until then the registries are empty and chat/research return
+/// provider-not-configured rather than fabricated results.
+fn build_runtime(config: &FileConfig) -> WebGateRuntime {
     let providers = ProviderRegistry::new();
     let connectors = ConnectorRegistry::new();
-    let scheduler = Scheduler::new(
-        RuntimeLimits::new(
-            env_usize("WEBGATE_MAX_CHAT", 8),
-            env_usize("WEBGATE_MAX_RESEARCH", 8),
-            env_usize("WEBGATE_MAX_BROWSER", 4),
-        ),
-        Duration::from_secs(120),
-    );
 
+    // Browser backend shared by all web-chat provider adapters.
+    let supervisor = Arc::new(AgentBrowserSupervisor::new(
+        AgentBrowserConfig {
+            command: config.browser.automation_command.clone(),
+            enabled: true,
+            timeout: Duration::from_secs(config.browser.operation_timeout_seconds),
+            profile_dir: Some(config.browser.session_root.clone()),
+            ..Default::default()
+        },
+        Arc::new(SystemProcessRunner),
+    ));
+    let browser_backend: Arc<dyn webgate_browser::BrowserBackend> =
+        Arc::new(AgentBrowserBackend::new(supervisor));
+
+    // Register enabled provider presets.
+    for mut preset in builtin_presets() {
+        if config
+            .providers
+            .enabled
+            .iter()
+            .any(|id| id == &preset.provider_id)
+        {
+            preset.enabled = true;
+            providers.register(Arc::new(GenericWebChatAdapter::new(
+                preset,
+                browser_backend.clone(),
+            )));
+        }
+    }
+
+    // Register enabled connectors.
     let http = Arc::new(ReqwestClient::new());
-
-    // --- Connectors ---
-    if let Ok(token) = std::env::var("WEBGATE_GITHUB_TOKEN") {
-        if !token.is_empty() {
-            let config = GitHubConfig {
+    let enabled = &config.connectors.enabled;
+    if enabled.iter().any(|id| id == "github") {
+        connectors.register(Arc::new(GitHubConnector::new(
+            GitHubConfig {
                 enabled: true,
-                token: Some(token),
-                ..Default::default()
-            };
-            connectors.register(Arc::new(GitHubConnector::new(config, http.clone())));
-        }
-    }
-
-    if env_bool("WEBGATE_REDDIT_ENABLED") {
-        let config = RedditConfig {
-            enabled: true,
-            ..Default::default()
-        };
-        connectors.register(Arc::new(RedditConnector::new(config, http.clone())));
-    }
-
-    if let Ok(token) = std::env::var("WEBGATE_X_BEARER_TOKEN") {
-        if !token.is_empty() {
-            let config = XConfig {
-                enabled: true,
-                bearer_token: Some(token),
-                ..Default::default()
-            };
-            connectors.register(Arc::new(XConnector::new(config, http.clone())));
-        }
-    }
-
-    if env_bool("WEBGATE_RSS_ENABLED") {
-        let config = RssConfig {
-            enabled: true,
-            ..Default::default()
-        };
-        connectors.register(Arc::new(RssConnector::new(config, http.clone())));
-    }
-
-    // --- Crawl4AI sidecar ---
-    let crawl4ai = std::env::var("WEBGATE_CRAWL4AI_URL")
-        .ok()
-        .filter(|u| !u.is_empty())
-        .map(|url| {
-            let config = Crawl4AiConfig {
-                enabled: true,
-                base_url: url,
-                token: std::env::var("WEBGATE_CRAWL4AI_TOKEN")
+                token: std::env::var("WEBGATE_GITHUB_TOKEN")
                     .ok()
                     .filter(|t| !t.is_empty()),
                 ..Default::default()
-            };
-            Arc::new(Crawl4AiClient::new(config, http.clone()))
-        });
-
-    // --- Web-chat providers ---
-    let webchat_enabled = std::env::var("WEBGATE_WEBCHAT_PROVIDERS").unwrap_or_default();
-    if !webchat_enabled.is_empty() {
-        let backend = build_browser_backend();
-        if let Some(backend) = backend {
-            let presets = builtin_presets();
-            let enabled_ids: Vec<String> = if webchat_enabled == "all" {
-                presets.iter().map(|p| p.provider_id.clone()).collect()
-            } else {
-                webchat_enabled
-                    .split(',')
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .collect()
-            };
-            for mut preset in presets {
-                if enabled_ids.contains(&preset.provider_id) {
-                    preset.enabled = true;
-                    let adapter = GenericWebChatAdapter::new(preset, backend.clone());
-                    providers.register(Arc::new(adapter));
-                }
-            }
-        }
+            },
+            http.clone(),
+        )));
     }
+    if enabled.iter().any(|id| id == "rss") {
+        connectors.register(Arc::new(RssConnector::new(
+            RssConfig {
+                enabled: true,
+                ..Default::default()
+            },
+            http.clone(),
+        )));
+    }
+    if enabled.iter().any(|id| id == "reddit") {
+        connectors.register(Arc::new(RedditConnector::new(
+            RedditConfig {
+                enabled: true,
+                ..Default::default()
+            },
+            http.clone(),
+        )));
+    }
+    if enabled.iter().any(|id| id == "x") {
+        connectors.register(Arc::new(XConnector::new(
+            XConfig {
+                enabled: true,
+                bearer_token: std::env::var("WEBGATE_X_BEARER_TOKEN")
+                    .ok()
+                    .filter(|t| !t.is_empty()),
+                ..Default::default()
+            },
+            http.clone(),
+        )));
+    }
+
+    // Crawl4AI sidecar (optional).
+    let crawl4ai = if config.crawl4ai.enabled {
+        Some(Arc::new(Crawl4AiClient::new(
+            Crawl4AiConfig {
+                enabled: true,
+                base_url: config.crawl4ai.base_url.clone(),
+                token: std::env::var("WEBGATE_CRAWL4AI_TOKEN")
+                    .ok()
+                    .filter(|t| !t.is_empty()),
+                timeout: Duration::from_secs(config.server.request_timeout_seconds),
+            },
+            http,
+        )))
+    } else {
+        None
+    };
+
+    let scheduler = Scheduler::new(
+        RuntimeLimits::new(
+            std::env::var("WEBGATE_MAX_CHAT")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(8),
+            std::env::var("WEBGATE_MAX_RESEARCH")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(8),
+            config.browser.max_sessions,
+        ),
+        Duration::from_secs(config.server.request_timeout_seconds),
+    );
 
     let jobs = match std::env::var("WEBGATE_JOBS_PATH") {
         Ok(path) if !path.is_empty() => JobStore::new_with_path(PathBuf::from(path)),
@@ -155,41 +294,22 @@ fn build_runtime() -> WebGateRuntime {
     WebGateRuntime::new_with_job_store(providers, connectors, scheduler, crawl4ai, jobs)
 }
 
-fn build_browser_backend() -> Option<Arc<dyn webgate_browser::BrowserBackend>> {
-    let command = std::env::var("WEBGATE_AGENT_BROWSER_BIN")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "agent-browser".to_string());
-
-    let config = AgentBrowserConfig {
-        command,
-        enabled: true,
-        timeout: Duration::from_secs(30),
-        max_output_bytes: 1 << 20,
-        profile_dir: std::env::var("WEBGATE_AGENT_BROWSER_PROFILE")
-            .ok()
-            .filter(|s| !s.is_empty()),
-    };
-
-    let supervisor = Arc::new(AgentBrowserSupervisor::new(
-        config,
-        Arc::new(SystemProcessRunner),
-    ));
-    Some(Arc::new(AgentBrowserBackend::new(supervisor)))
-}
-
-fn api_config() -> ApiConfig {
+fn api_config(config: &FileConfig) -> ApiConfig {
     ApiConfig {
         auth_token: std::env::var("WEBGATE_API_TOKEN")
             .ok()
             .filter(|t| !t.is_empty()),
         egress: EgressPolicy::default(),
+        max_request_bytes: config.server.max_request_bytes,
     }
 }
 
 fn mcp_config() -> webgate_mcp::McpConfig {
     webgate_mcp::McpConfig {
-        allow_provider_submission: env_bool("WEBGATE_MCP_ALLOW_SUBMISSION"),
+        allow_provider_submission: std::env::var("WEBGATE_MCP_ALLOW_SUBMISSION")
+            .ok()
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false),
         egress: EgressPolicy::default(),
     }
 }
@@ -198,7 +318,8 @@ fn mcp_config() -> webgate_mcp::McpConfig {
 fn doctor() {
     use webgate_core::audit::{redact_secret, redact_url};
 
-    let runtime = build_runtime();
+    let config = load_config();
+    let runtime = build_runtime(&config);
     let providers = runtime.providers().list();
     let enabled = providers.iter().filter(|d| d.enabled).count();
     println!("WebGate doctor");
@@ -207,18 +328,10 @@ fn doctor() {
         providers.len(),
         enabled
     );
-    for p in &providers {
-        println!("    - {} ({})", p.id, p.display_name);
-    }
-
-    let connectors = runtime.connectors().list();
-    println!("  connectors: {} registered", connectors.len());
-    for c in &connectors {
-        println!(
-            "    - {} (search={}, fetch={}, crawl={})",
-            c.id, c.supports_search, c.supports_fetch, c.supports_crawl
-        );
-    }
+    println!(
+        "  connectors: {} registered",
+        runtime.connectors().list().len()
+    );
 
     match std::env::var("WEBGATE_API_TOKEN") {
         Ok(token) if !token.is_empty() => {
@@ -234,68 +347,45 @@ fn doctor() {
         }
         _ => println!("  mcp-http auth: DISABLED - set WEBGATE_MCP_TOKEN for non-loopback use"),
     }
-    match std::env::var("WEBGATE_CRAWL4AI_URL") {
-        Ok(url) if !url.is_empty() => println!(
+    if config.crawl4ai.enabled {
+        println!(
             "  crawl4ai sidecar: {} (token {})",
-            redact_url(&url),
+            redact_url(&config.crawl4ai.base_url),
             redact_secret(&std::env::var("WEBGATE_CRAWL4AI_TOKEN").unwrap_or_default()),
-        ),
-        _ => println!("  crawl4ai sidecar: disabled (set WEBGATE_CRAWL4AI_URL to enable)"),
+        );
+    } else {
+        println!("  crawl4ai sidecar: disabled (set [crawl4ai] enabled = true to enable)");
     }
-
-    match std::env::var("WEBGATE_AGENT_BROWSER_BIN") {
-        Ok(bin) if !bin.is_empty() => {
-            println!(
-                "  agent-browser: {} (webchat providers: {})",
-                bin,
-                std::env::var("WEBGATE_WEBCHAT_PROVIDERS").unwrap_or_default()
-            );
-        }
-        _ => println!("  agent-browser: not configured (set WEBGATE_AGENT_BROWSER_BIN)"),
-    }
-
     println!("  egress policy: default (loopback, private, link-local, and metadata IPs blocked)");
-}
-
-fn env_usize(key: &str, default: usize) -> usize {
-    std::env::var(key)
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(default)
-}
-
-fn env_bool(key: &str) -> bool {
-    std::env::var(key)
-        .ok()
-        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        .unwrap_or(false)
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    let config = load_config();
     tracing_subscriber::fmt()
         .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+            EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| EnvFilter::new(&config.logging.level)),
         )
         .init();
 
     match Args::parse().command {
         Command::Serve { host, port } => {
-            let runtime = build_runtime();
-            let config = api_config();
+            let runtime = build_runtime(&config);
+            let config = api_config(&config);
             let address = format!("{host}:{port}");
             let listener = TcpListener::bind(&address).await?;
             tracing::info!(%address, auth = config.auth_token.is_some(), "WebGate API listening");
             serve(listener, webgate_api::router(runtime, config)).await?;
         }
         Command::Mcp => {
-            let runtime = build_runtime();
+            let runtime = build_runtime(&config);
             let config = mcp_config();
             let server = webgate_mcp::McpServer::new(runtime, config);
             webgate_mcp::run_stdio(server).await?;
         }
         Command::McpHttp { host, port } => {
-            let runtime = build_runtime();
+            let runtime = build_runtime(&config);
             let config = mcp_config();
             let server = webgate_mcp::McpServer::new(runtime, config);
             let addr = format!("{host}:{port}")
