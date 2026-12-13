@@ -60,7 +60,7 @@ impl ArtifactStore {
         let created_at = chrono::Utc::now().to_rfc3339();
 
         // Write the file.
-        let artifact_path = self.base_dir.join(&artifact_id);
+        let artifact_path = self.base_dir.join(artifact_id.to_string());
         tokio::fs::write(&artifact_path, &data)
             .await
             .map_err(|e| WebGateError::Upstream(format!("artifact write failed: {e}")))?;

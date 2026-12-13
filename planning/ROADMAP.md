@@ -9,7 +9,7 @@ Statuses: planned, in_progress, blocked, done. Update only when implementation a
 - [x] Local-first, recovery, evidence, security, crawler, and MCP decisions.
 - [x] Rust workspace/API/CLI scaffold.
 - [x] CI workflow.
-- [ ] First CI run green; fix compile/lint issues.
+- [x] First CI run green; fix compile/lint issues.
 
 Exit: reproducible quality gates; one binary starts; health/model routes work; chat returns provider-not-configured rather than fabricated completions.
 
