@@ -1,6 +1,6 @@
 //! Artifact storage for browser-produced files (screenshots, PDFs, downloads).
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use tokio::sync::RwLock;
@@ -55,7 +55,7 @@ impl ArtifactStore {
         content_type: &str,
         data: Vec<u8>,
     ) -> Result<ArtifactMeta, WebGateError> {
-        let artifact_id = Uuid::new_v4().to_string();
+        let artifact_id = Uuid::new_v4();
         let size_bytes = data.len() as u64;
         let created_at = chrono::Utc::now().to_rfc3339();
 
@@ -82,25 +82,25 @@ impl ArtifactStore {
     }
 
     /// Retrieve an artifact by ID. Returns the raw bytes.
-    pub async fn retrieve(&self, artifact_id: &str) -> Result<Vec<u8>, WebGateError> {
-        let path = self.base_dir.join(artifact_id);
+    pub async fn retrieve(&self, artifact_id: Uuid) -> Result<Vec<u8>, WebGateError> {
+        let path = self.base_dir.join(artifact_id.to_string());
         tokio::fs::read(&path)
             .await
             .map_err(|_| WebGateError::InvalidRequest(format!("artifact not found: {artifact_id}")))
     }
 
     /// Get artifact metadata by ID.
-    pub async fn meta(&self, artifact_id: &str) -> Option<ArtifactMeta> {
-        self.index.read().await.get(artifact_id).cloned()
+    pub async fn meta(&self, artifact_id: Uuid) -> Option<ArtifactMeta> {
+        self.index.read().await.get(&artifact_id).cloned()
     }
 
     /// List all artifacts, optionally filtered by job ID.
-    pub async fn list(&self, job_id: Option<&str>) -> Vec<ArtifactMeta> {
+    pub async fn list(&self, job_id: Option<Uuid>) -> Vec<ArtifactMeta> {
         let index = self.index.read().await;
         index
             .values()
             .filter(|m| match job_id {
-                Some(jid) => m.job_id.as_deref() == Some(jid),
+                Some(jid) => m.job_id == Some(jid),
                 None => true,
             })
             .cloned()
@@ -108,12 +108,12 @@ impl ArtifactStore {
     }
 
     /// Delete an artifact by ID.
-    pub async fn delete(&self, artifact_id: &str) -> Result<(), WebGateError> {
-        let path = self.base_dir.join(artifact_id);
+    pub async fn delete(&self, artifact_id: Uuid) -> Result<(), WebGateError> {
+        let path = self.base_dir.join(artifact_id.to_string());
         tokio::fs::remove_file(&path).await.map_err(|_| {
             WebGateError::InvalidRequest(format!("artifact not found: {artifact_id}"))
         })?;
-        self.index.write().await.remove(artifact_id);
+        self.index.write().await.remove(&artifact_id);
         Ok(())
     }
 }
