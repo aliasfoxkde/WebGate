@@ -7,8 +7,10 @@ use tokio::sync::{Semaphore, SemaphorePermit, oneshot};
 use tokio::task::JoinHandle;
 use webgate_core::{Job, JobKind, WebGateError};
 
+pub mod artifact;
 pub mod orchestrator;
 
+pub use artifact::{ArtifactKind, ArtifactMeta, ArtifactStore};
 pub use orchestrator::WebGateRuntime;
 
 #[derive(Clone)]
@@ -168,12 +170,23 @@ impl CircuitBreaker {
 
 use parking_lot::RwLock;
 use std::collections::HashMap;
+use std::path::PathBuf;
 use webgate_core::{Id, OperationState, Session};
 
-/// In-memory job store for durable job tracking.
-#[derive(Clone, Default)]
+/// Job store with optional file-backed persistence.
+#[derive(Clone)]
 pub struct JobStore {
     jobs: Arc<RwLock<HashMap<Id, Job>>>,
+    path: Option<PathBuf>,
+}
+
+impl Default for JobStore {
+    fn default() -> Self {
+        Self {
+            jobs: Arc::new(RwLock::new(HashMap::new())),
+            path: None,
+        }
+    }
 }
 
 impl JobStore {
@@ -181,8 +194,28 @@ impl JobStore {
         Self::default()
     }
 
+    /// Create a job store that persists to the given path.
+    pub fn new_with_path(path: PathBuf) -> Self {
+        let jobs = Arc::new(RwLock::new(HashMap::new()));
+        // Load existing jobs from file if it exists.
+        if let Ok(content) = std::fs::read_to_string(&path) {
+            if let Ok(job_list) = serde_json::from_str::<Vec<Job>>(&content) {
+                let mut map = jobs.write();
+                for job in job_list {
+                    map.insert(job.job_id, job);
+                }
+            }
+        }
+        Self {
+            jobs,
+            path: Some(path),
+        }
+    }
+
     pub fn insert(&self, job: Job) {
-        self.jobs.write().insert(job.job_id, job);
+        let mut jobs = self.jobs.write();
+        jobs.insert(job.job_id, job);
+        self.persist_locked(&jobs);
     }
 
     pub fn get(&self, job_id: Id) -> Option<Job> {
@@ -196,6 +229,7 @@ impl JobStore {
             .ok_or_else(|| WebGateError::InvalidRequest(format!("job not found: {job_id}")))?;
         job.state = state;
         job.updated_at = chrono::Utc::now().to_rfc3339();
+        self.persist_locked(&jobs);
         Ok(())
     }
 
@@ -207,6 +241,7 @@ impl JobStore {
         job.result = Some(result);
         job.state = OperationState::Completed;
         job.updated_at = chrono::Utc::now().to_rfc3339();
+        self.persist_locked(&jobs);
         Ok(())
     }
 
@@ -218,11 +253,22 @@ impl JobStore {
         job.error = Some(error);
         job.state = OperationState::Failed;
         job.updated_at = chrono::Utc::now().to_rfc3339();
+        self.persist_locked(&jobs);
         Ok(())
     }
 
     pub fn list(&self) -> Vec<Job> {
         self.jobs.read().values().cloned().collect()
+    }
+
+    /// Persist the current job map to the file. Must be called with the write lock held.
+    fn persist_locked(&self, jobs: &HashMap<Id, Job>) {
+        if let Some(path) = &self.path {
+            let job_list: Vec<Job> = jobs.values().cloned().collect();
+            if let Ok(json) = serde_json::to_string_pretty(&job_list) {
+                let _ = std::fs::write(path, json);
+            }
+        }
     }
 }
 

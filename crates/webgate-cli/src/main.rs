@@ -2,20 +2,22 @@ use anyhow::Result;
 use axum::serve;
 use clap::{Parser, Subcommand};
 use serde::Deserialize;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
 use webgate_api::ApiConfig;
-use webgate_browser::{AgentBrowserConfig, AgentBrowserSupervisor, SystemProcessRunner};
-use webgate_connectors::http::ReqwestClient;
+use webgate_browser::{
+    AgentBrowserBackend, AgentBrowserConfig, AgentBrowserSupervisor, SystemProcessRunner,
+};
 use webgate_connectors::{
     ConnectorRegistry, Crawl4AiClient, Crawl4AiConfig, GitHubConfig, GitHubConnector, RedditConfig,
-    RedditConnector, RssConfig, RssConnector, XConfig, XConnector,
+    RedditConnector, ReqwestClient, RssConfig, RssConnector, XConfig, XConnector,
 };
 use webgate_core::policy::EgressPolicy;
 use webgate_providers::{GenericWebChatAdapter, ProviderRegistry, builtin_presets};
-use webgate_runtime::{RuntimeLimits, Scheduler, WebGateRuntime};
+use webgate_runtime::{JobStore, RuntimeLimits, Scheduler, WebGateRuntime};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -178,7 +180,7 @@ fn build_runtime(config: &FileConfig) -> WebGateRuntime {
     let connectors = ConnectorRegistry::new();
 
     // Browser backend shared by all web-chat provider adapters.
-    let browser_backend = Arc::new(AgentBrowserSupervisor::new(
+    let supervisor = Arc::new(AgentBrowserSupervisor::new(
         AgentBrowserConfig {
             command: config.browser.automation_command.clone(),
             enabled: true,
@@ -188,6 +190,8 @@ fn build_runtime(config: &FileConfig) -> WebGateRuntime {
         },
         Arc::new(SystemProcessRunner),
     ));
+    let browser_backend: Arc<dyn webgate_browser::BrowserBackend> =
+        Arc::new(AgentBrowserBackend::new(supervisor));
 
     // Register enabled provider presets.
     for mut preset in builtin_presets() {
@@ -283,7 +287,11 @@ fn build_runtime(config: &FileConfig) -> WebGateRuntime {
         Duration::from_secs(config.server.request_timeout_seconds),
     );
 
-    WebGateRuntime::new(providers, connectors, scheduler, crawl4ai)
+    let jobs = match std::env::var("WEBGATE_JOBS_PATH") {
+        Ok(path) if !path.is_empty() => JobStore::new_with_path(PathBuf::from(path)),
+        _ => JobStore::default(),
+    };
+    WebGateRuntime::new_with_job_store(providers, connectors, scheduler, crawl4ai, jobs)
 }
 
 fn api_config(config: &FileConfig) -> ApiConfig {

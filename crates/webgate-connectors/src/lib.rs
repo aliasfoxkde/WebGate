@@ -14,7 +14,7 @@ pub mod x;
 
 pub use crawl4ai::{Crawl4AiClient, Crawl4AiConfig, CrawlOutput};
 pub use github::{GitHubConfig, GitHubConnector};
-pub use http::{HttpClient, HttpResponse};
+pub use http::{HttpClient, HttpResponse, ReqwestClient};
 pub use reddit::{RedditConfig, RedditConnector};
 pub use rss::{RssConfig, RssConnector};
 pub use x::{XConfig, XConnector};

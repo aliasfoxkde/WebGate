@@ -11,15 +11,17 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use webgate_core::WebGateError;
 
+pub mod backend;
 pub mod lightpanda;
 pub mod process;
 pub mod supervisor;
 
+pub use backend::AgentBrowserBackend;
 pub use lightpanda::{FetchedPage, LightpandaConfig, LightpandaFetchAdapter};
 pub use process::{ProcessOutput, ProcessRequest, ProcessRunner, SystemProcessRunner};
 pub use supervisor::{AgentBrowserConfig, AgentBrowserSupervisor, PageSnapshot};
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BrowserEngine {
     AgentBrowser,

@@ -10,12 +10,7 @@ use std::time::Duration;
 
 use webgate_core::WebGateError;
 
-use async_trait::async_trait;
-
 use crate::process::{ProcessOutput, ProcessRequest, ProcessRunner};
-use crate::{
-    BrowserBackend, BrowserCapabilities, BrowserDescriptor, BrowserEngine, BrowserSessionRequest,
-};
 
 /// Configuration for the agent-browser supervisor.
 #[derive(Clone, Debug)]
@@ -82,22 +77,6 @@ impl AgentBrowserSupervisor {
             None
         } else {
             Some(version)
-        })
-    }
-
-    /// Synchronous descriptor view used by tests and non-async callers.
-    pub fn descriptor_sync(&self) -> Result<crate::BrowserDescriptor, WebGateError> {
-        Ok(crate::BrowserDescriptor {
-            engine: crate::BrowserEngine::AgentBrowser,
-            version: self.discover()?,
-            capabilities: crate::BrowserCapabilities {
-                cdp: false,
-                webdriver_bidi: false,
-                javascript: true,
-                accessibility_snapshot: true,
-                persistent_profile: self.config.profile_dir.is_some(),
-                ..Default::default()
-            },
         })
     }
 
@@ -494,138 +473,5 @@ mod tests {
             supervisor.close_session("--flag"),
             Err(WebGateError::InvalidRequest(_))
         ));
-    }
-}
-
-/// Async `BrowserBackend` view over the synchronous supervisor, so provider
-/// adapters can drive agent-browser through the engine-agnostic trait.
-/// Subprocess calls are blocking; they run on the blocking pool.
-#[async_trait]
-impl BrowserBackend for AgentBrowserSupervisor {
-    async fn descriptor(&self) -> Result<BrowserDescriptor, WebGateError> {
-        let version = self.discover()?;
-        Ok(BrowserDescriptor {
-            engine: BrowserEngine::AgentBrowser,
-            version,
-            capabilities: BrowserCapabilities {
-                cdp: false,
-                webdriver_bidi: false,
-                javascript: true,
-                accessibility_snapshot: true,
-                persistent_profile: self.config.profile_dir.is_some(),
-                ..Default::default()
-            },
-        })
-    }
-
-    async fn open_session(&self, request: BrowserSessionRequest) -> Result<String, WebGateError> {
-        self.open_session(request.profile_key.as_deref())
-    }
-
-    async fn close_session(&self, session_id: &str) -> Result<(), WebGateError> {
-        self.close_session(session_id)
-    }
-
-    async fn navigate(&self, session_id: &str, url: &str) -> Result<(), WebGateError> {
-        self.navigate(session_id, url)
-    }
-
-    async fn snapshot(&self, session_id: &str) -> Result<PageSnapshot, WebGateError> {
-        self.snapshot(session_id)
-    }
-
-    async fn get_text(
-        &self,
-        session_id: &str,
-        selector: &str,
-    ) -> Result<Option<String>, WebGateError> {
-        self.get_text(session_id, selector)
-    }
-
-    async fn fill(&self, session_id: &str, selector: &str, text: &str) -> Result<(), WebGateError> {
-        self.type_text(session_id, selector, text)
-    }
-
-    async fn click(&self, session_id: &str, selector: &str) -> Result<(), WebGateError> {
-        self.click(session_id, selector)
-    }
-
-    async fn wait_for(
-        &self,
-        session_id: &str,
-        selector: &str,
-        timeout: Duration,
-    ) -> Result<(), WebGateError> {
-        self.wait_for(session_id, selector, timeout)
-    }
-}
-
-#[cfg(test)]
-mod backend_tests {
-    use super::*;
-    use crate::process::ProcessOutput;
-    use std::collections::VecDeque;
-    use std::sync::Mutex;
-
-    struct FakeRunner {
-        responses: Mutex<VecDeque<Result<ProcessOutput, WebGateError>>>,
-    }
-
-    impl FakeRunner {
-        fn new(responses: Vec<Result<ProcessOutput, WebGateError>>) -> Self {
-            Self {
-                responses: Mutex::new(VecDeque::from(responses)),
-            }
-        }
-    }
-
-    impl ProcessRunner for FakeRunner {
-        fn run(&self, _request: &ProcessRequest) -> Result<ProcessOutput, WebGateError> {
-            self.responses
-                .lock()
-                .unwrap()
-                .pop_front()
-                .unwrap_or(Ok(ProcessOutput {
-                    stdout: String::new(),
-                    stderr: String::new(),
-                    exit_code: Some(0),
-                }))
-        }
-    }
-
-    fn ok(stdout: &str) -> Result<ProcessOutput, WebGateError> {
-        Ok(ProcessOutput {
-            stdout: stdout.to_string(),
-            stderr: String::new(),
-            exit_code: Some(0),
-        })
-    }
-
-    #[test]
-    fn backend_open_and_fill_roundtrip() {
-        let supervisor = AgentBrowserSupervisor::new(
-            AgentBrowserConfig {
-                enabled: true,
-                ..Default::default()
-            },
-            Arc::new(FakeRunner::new(vec![ok("sess-7"), ok("")])),
-        );
-        let id = supervisor.open_session(Some("work")).unwrap();
-        assert_eq!(id, "sess-7");
-        supervisor.type_text("sess-7", "#prompt", "hello").unwrap();
-    }
-
-    #[test]
-    fn backend_descriptor_reports_engine() {
-        let supervisor = AgentBrowserSupervisor::new(
-            AgentBrowserConfig {
-                enabled: true,
-                ..Default::default()
-            },
-            Arc::new(FakeRunner::new(vec![ok("agent-browser 1.2.3")])),
-        );
-        let descriptor = supervisor.descriptor_sync().unwrap();
-        assert!(matches!(descriptor.engine, BrowserEngine::AgentBrowser));
-        assert_eq!(descriptor.version.as_deref(), Some("agent-browser 1.2.3"));
     }
 }
