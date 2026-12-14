@@ -1,8 +1,11 @@
 # syntax=docker/dockerfile:1
 
-# Build stage: compile the optimized release binary.
+# Build stage: compile the optimized release binary reproducibly.
+# SOURCE_DATE_EPOCH pins timestamps; single codegen unit avoids link-order
+# nondeterminism.
 FROM rust:1.85 AS builder
 WORKDIR /build
+ENV SOURCE_DATE_EPOCH=0
 
 # Copy manifests and sources, then build the whole workspace in release mode.
 COPY Cargo.toml Cargo.lock ./
