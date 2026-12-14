@@ -3,31 +3,55 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::{Semaphore, SemaphorePermit, oneshot};
+use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use webgate_core::{Job, JobKind, WebGateError};
 
 pub mod artifact;
+pub mod budget;
 pub mod cache;
 pub mod orchestrator;
 
 pub use artifact::{ArtifactKind, ArtifactMeta, ArtifactStore};
+pub use budget::{AdaptiveLimiter, AdaptivePermit, WorkloadBudgets, WorkloadLimiters};
 pub use cache::TtlCache;
 pub use orchestrator::WebGateRuntime;
 
 #[derive(Clone)]
 pub struct RuntimeLimits {
-    pub max_chat_requests: Arc<Semaphore>,
-    pub max_research_jobs: Arc<Semaphore>,
-    pub max_browser_sessions: Arc<Semaphore>,
+    pub chat: AdaptiveLimiter,
+    pub research: AdaptiveLimiter,
+    pub browser: AdaptiveLimiter,
 }
 
 impl RuntimeLimits {
+    /// Fixed upper bounds with a minimum of one; budgets refine the minimums.
     pub fn new(max_chat: usize, max_research: usize, max_browser: usize) -> Self {
+        Self::from_budgets(&WorkloadBudgets {
+            chat: (1, max_chat),
+            research: (1, max_research),
+            browser: (1, max_browser),
+        })
+    }
+
+    /// Build limits from per-workload budget bounds.
+    pub fn from_budgets(budgets: &WorkloadBudgets) -> Self {
+        let limiters = budgets.limiters();
         Self {
-            max_chat_requests: Arc::new(Semaphore::new(max_chat)),
-            max_research_jobs: Arc::new(Semaphore::new(max_research)),
-            max_browser_sessions: Arc::new(Semaphore::new(max_browser)),
+            chat: limiters.chat,
+            research: limiters.research,
+            browser: limiters.browser,
+        }
+    }
+
+    /// The limiter for a job class.
+    pub fn for_kind(&self, kind: JobKind) -> &AdaptiveLimiter {
+        match kind {
+            JobKind::ChatCompletion => &self.chat,
+            JobKind::Research | JobKind::Scrape | JobKind::Crawl | JobKind::Extract => {
+                &self.research
+            }
+            JobKind::ImageGeneration => &self.browser,
         }
     }
 }
@@ -54,18 +78,8 @@ impl Scheduler {
 
     /// Acquire a concurrency permit for the given job class. The returned
     /// permit must be held for the duration of the operation.
-    pub async fn acquire(&self, kind: JobKind) -> Result<SemaphorePermit<'_>, WebGateError> {
-        let semaphore: &Arc<Semaphore> = match kind {
-            JobKind::ChatCompletion => &self.limits.max_chat_requests,
-            JobKind::Research | JobKind::Scrape | JobKind::Crawl | JobKind::Extract => {
-                &self.limits.max_research_jobs
-            }
-            JobKind::ImageGeneration => &self.limits.max_browser_sessions,
-        };
-        semaphore
-            .acquire()
-            .await
-            .map_err(|e| WebGateError::Upstream(format!("scheduler permit closed: {e}")))
+    pub async fn acquire(&self, kind: JobKind) -> AdaptivePermit {
+        self.limits.for_kind(kind).acquire().await
     }
 
     /// Submit a job for execution. The returned `ScheduledJob` can be canceled or awaited.
@@ -74,39 +88,31 @@ impl Scheduler {
         F: FnOnce() -> Fut + Send + 'static,
         Fut: std::future::Future<Output = Result<serde_json::Value, WebGateError>> + Send + 'static,
     {
-        let semaphore: Arc<Semaphore> = match job.kind {
-            JobKind::ChatCompletion => self.limits.max_chat_requests.clone(),
-            JobKind::Research | JobKind::Scrape | JobKind::Crawl | JobKind::Extract => {
-                self.limits.max_research_jobs.clone()
-            }
-            JobKind::ImageGeneration => self.limits.max_browser_sessions.clone(),
-        };
+        let limiter = self.limits.for_kind(job.kind.clone()).clone();
 
         let (cancel_tx, mut cancel_rx) = oneshot::channel();
         let (completion_tx, completion_rx) = oneshot::channel();
 
         let timeout_dur = self.timeout;
         let handle = tokio::spawn(async move {
-            let permit = match semaphore.acquire().await {
-                Ok(p) => p,
-                Err(e) => {
-                    let _ = completion_tx.send(Err(WebGateError::Upstream(format!(
-                        "scheduler permit closed: {e}"
-                    ))));
-                    return;
-                }
-            };
-            let _permit = permit;
+            let _permit = limiter.acquire().await;
             tokio::select! {
                 _ = &mut cancel_rx => {
                     let _ = completion_tx.send(Err(WebGateError::PolicyDenied("canceled".to_string())));
+                    limiter.record_failure();
                 }
                 res = tokio::time::timeout(timeout_dur, f()) => {
                     match res {
-                        Ok(v) => {
-                            let _ = completion_tx.send(v);
+                        Ok(Ok(v)) => {
+                            limiter.record_success();
+                            let _ = completion_tx.send(Ok(v));
+                        }
+                        Ok(Err(e)) => {
+                            limiter.record_failure();
+                            let _ = completion_tx.send(Err(e));
                         }
                         Err(_) => {
+                            limiter.record_failure();
                             let _ = completion_tx.send(Err(WebGateError::Timeout("job timed out".to_string())));
                         }
                     }

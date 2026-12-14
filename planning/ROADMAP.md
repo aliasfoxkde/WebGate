@@ -67,7 +67,7 @@ Exit: independently managed service behind Amortyx or direct local clients.
 
 ## Phase 5 — Optimization and extensions
 
-- [ ] Workload-specific resource budgets and adaptive concurrency.
+- [x] Workload-specific resource budgets and adaptive concurrency.
 - [x] Fetch/extraction cache and safe idempotent request cache.
 - [ ] Optional local search/vector index.
 - [ ] Ladybird/Obscura backends where capabilities justify them.

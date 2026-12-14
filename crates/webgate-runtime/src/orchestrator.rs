@@ -118,15 +118,17 @@ impl WebGateRuntime {
                 "circuit breaker open: provider backend is failing".to_string(),
             ));
         }
-        let _permit = self.scheduler.acquire(JobKind::ChatCompletion).await?;
+        let permit = self.scheduler.acquire(JobKind::ChatCompletion).await;
         let provider = self.route_provider(&request.model)?;
         match provider.complete(request).await {
             Ok(reply) => {
                 self.circuit_breaker.record_success();
+                permit.succeed();
                 Ok(reply)
             }
             Err(e) => {
                 self.circuit_breaker.record_failure();
+                permit.fail();
                 Err(e)
             }
         }
@@ -142,15 +144,17 @@ impl WebGateRuntime {
                 "circuit breaker open: provider backend is failing".to_string(),
             ));
         }
-        let _permit = self.scheduler.acquire(JobKind::ChatCompletion).await?;
+        let permit = self.scheduler.acquire(JobKind::ChatCompletion).await;
         let provider = self.route_provider(&request.model)?;
         match provider.stream(request).await {
             Ok(chunks) => {
                 self.circuit_breaker.record_success();
+                permit.succeed();
                 Ok(chunks)
             }
             Err(e) => {
                 self.circuit_breaker.record_failure();
+                permit.fail();
                 Err(e)
             }
         }
@@ -163,31 +167,39 @@ impl WebGateRuntime {
         query: &str,
         limit: u32,
     ) -> Result<Vec<EvidenceRecord>, WebGateError> {
-        let _permit = self.scheduler.acquire(JobKind::Research).await?;
-        let connector = self.connectors.get(connector_id).ok_or_else(|| {
-            WebGateError::BackendNotConfigured(format!(
-                "connector {connector_id} is not registered"
-            ))
-        })?;
-        // Idempotent read: cache successful research results.
-        let cache_key = format!("research:{connector_id}:{query}:{limit}");
-        if let Some(cached) = self.cache.get(&cache_key) {
-            if let Ok(records) = serde_json::from_str::<Vec<EvidenceRecord>>(&cached) {
-                return Ok(records);
+        let permit = self.scheduler.acquire(JobKind::Research).await;
+        let outcome: Result<Vec<EvidenceRecord>, WebGateError> = async {
+            let connector = self.connectors.get(connector_id).ok_or_else(|| {
+                WebGateError::BackendNotConfigured(format!(
+                    "connector {connector_id} is not registered"
+                ))
+            })?;
+            // Idempotent read: cache successful research results.
+            let cache_key = format!("research:{connector_id}:{query}:{limit}");
+            if let Some(cached) = self.cache.get(&cache_key) {
+                if let Ok(records) = serde_json::from_str::<Vec<EvidenceRecord>>(&cached) {
+                    return Ok(records);
+                }
             }
+            let records = connector
+                .search(SearchRequest {
+                    query: query.to_string(),
+                    limit: Some(limit),
+                    cursor: None,
+                })
+                .await?;
+            let records: Vec<EvidenceRecord> = records.into_iter().map(normalize_record).collect();
+            if let Ok(json) = serde_json::to_string(&records) {
+                self.cache.insert(cache_key, json);
+            }
+            Ok(records)
         }
-        let records = connector
-            .search(SearchRequest {
-                query: query.to_string(),
-                limit: Some(limit),
-                cursor: None,
-            })
-            .await?;
-        let records: Vec<EvidenceRecord> = records.into_iter().map(normalize_record).collect();
-        if let Ok(json) = serde_json::to_string(&records) {
-            self.cache.insert(cache_key, json);
+        .await;
+        match &outcome {
+            Ok(_) => permit.succeed(),
+            Err(_) => permit.fail(),
         }
-        Ok(records)
+        outcome
     }
 
     /// Fetch a single piece of evidence from a source connector.
@@ -234,39 +246,47 @@ impl WebGateRuntime {
         &self,
         request: ImageGenerationRequest,
     ) -> Result<ImageGenerationReply, WebGateError> {
-        let _permit = self.scheduler.acquire(JobKind::ImageGeneration).await?;
-        let provider = self.route_provider(&request.model)?;
-        if !provider.descriptor().capabilities.image_generation {
-            return Err(WebGateError::UnsupportedCapability(
-                "image generation".to_string(),
-            ));
-        }
-        let bytes = provider.generate_image(request).await?;
-        let sha256 = content_hash(&bytes);
-        let size_bytes = bytes.len() as u64;
-        let artifact_id = match &self.artifacts {
-            Some(store) => {
-                let meta = store
-                    .store(
-                        None,
-                        ArtifactKind::Image,
-                        "generated.png",
-                        "image/png",
-                        bytes,
-                    )
-                    .await?;
-                Some(meta.artifact_id)
+        let permit = self.scheduler.acquire(JobKind::ImageGeneration).await;
+        let outcome: Result<ImageGenerationReply, WebGateError> = async {
+            let provider = self.route_provider(&request.model)?;
+            if !provider.descriptor().capabilities.image_generation {
+                return Err(WebGateError::UnsupportedCapability(
+                    "image generation".to_string(),
+                ));
             }
-            None => None,
-        };
-        Ok(ImageGenerationReply {
-            images: vec![ImageAsset {
-                artifact_id,
-                content_type: "image/png".to_string(),
-                size_bytes,
-                sha256,
-            }],
-        })
+            let bytes = provider.generate_image(request).await?;
+            let sha256 = content_hash(&bytes);
+            let size_bytes = bytes.len() as u64;
+            let artifact_id = match &self.artifacts {
+                Some(store) => {
+                    let meta = store
+                        .store(
+                            None,
+                            ArtifactKind::Image,
+                            "generated.png",
+                            "image/png",
+                            bytes,
+                        )
+                        .await?;
+                    Some(meta.artifact_id)
+                }
+                None => None,
+            };
+            Ok(ImageGenerationReply {
+                images: vec![ImageAsset {
+                    artifact_id,
+                    content_type: "image/png".to_string(),
+                    size_bytes,
+                    sha256,
+                }],
+            })
+        }
+        .await;
+        match &outcome {
+            Ok(_) => permit.succeed(),
+            Err(_) => permit.fail(),
+        }
+        outcome
     }
 
     /// Submit an asynchronous job. The job is inserted into the store and

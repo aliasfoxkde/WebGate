@@ -23,6 +23,7 @@ Complete tasks in dependency order. Each task should be assigned independently a
 | WG-017 | P2 | Image generation and artifact workflow | WG-005, WG-009 |
 | WG-018 | P2 | systemd, Docker and release packaging | WG-001, WG-016 |
 | WG-019 | P2 | Image artifacts, async jobs API, scopes, retrieval cache | WG-005, WG-016 |
+| WG-020 | P2 | Workload budgets and adaptive concurrency | WG-004, WG-019 |
 
 Use `tasks/WG-NNN-*.md` for scope, exclusions, acceptance criteria, tests, and documentation changes.
 
