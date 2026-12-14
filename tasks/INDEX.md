@@ -25,6 +25,7 @@ Complete tasks in dependency order. Each task should be assigned independently a
 | WG-019 | P2 | Image artifacts, async jobs API, scopes, retrieval cache | WG-005, WG-016 |
 | WG-020 | P2 | Workload budgets and adaptive concurrency | WG-004, WG-019 |
 | WG-022 | P2 | Multi-user identity/session isolation | WG-016 |
+| WG-023 | P2 | Reproducible multi-platform releases and containers | WG-018 |
 
 Use `tasks/WG-NNN-*.md` for scope, exclusions, acceptance criteria, tests, and documentation changes.
 
