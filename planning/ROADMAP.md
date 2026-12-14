@@ -70,7 +70,7 @@ Exit: independently managed service behind Amortyx or direct local clients.
 - [x] Workload-specific resource budgets and adaptive concurrency.
 - [x] Fetch/extraction cache and safe idempotent request cache.
 - [x] Optional local search/vector index.
-- [ ] Ladybird/Obscura backends where capabilities justify them.
+- [ ] Ladybird/Obscura backends where capabilities justify them. (Deferred: enum variants exist; no implementation yet.)
 - [x] Image/audio/video provider capabilities and artifacts.
 - [x] Multi-user identity/session isolation.
 - [x] Reproducible multi-platform releases and containers.
