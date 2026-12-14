@@ -4,7 +4,7 @@
 
 WebGate is a Rust-first service and CLI exposing OpenAI-compatible APIs over browser-backed AI providers, web scraping/crawling, research connectors, and MCP tools.
 
-> **Status: core runtime implemented.** The Rust workspace, HTTP/CLI/MCP facades, provider/connector registries, scheduler, durable jobs, evidence normalization, audit, and SSRF policy are in place with deterministic fake-adapter tests. Remaining: image/artifact workflows (WG-017), release packaging (WG-018), async endpoints, and scope/retention controls.
+> **Status: v0.1.0 released.** The Rust workspace, HTTP/CLI/MCP facades, provider/connector registries, scheduler, durable jobs, evidence normalization, audit, SSRF policy, image/artifact workflows, and release packaging are in place with deterministic fake-adapter tests. See [releases](https://github.com/aliasfoxkde/WebGate/releases/tag/v0.1.0) for platform binaries.
 
 ## Design goals
 
@@ -94,7 +94,7 @@ Until a real provider adapter is configured, chat completions deliberately retur
 | Streaming, durable jobs, recovery | Implemented |
 | MCP server (stdio + HTTP) | Implemented |
 | Auth, SSRF, audit, metrics | Implemented |
-| Image/artifact workflows, release packaging | Planned (WG-017, WG-018) |
+| Image/artifact workflows, release packaging | Implemented |
 
 ## Important project boundaries
 
