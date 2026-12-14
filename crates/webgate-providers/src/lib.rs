@@ -3,7 +3,9 @@
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use webgate_core::{ChatCompletionChunk, ChatCompletionRequest, WebGateError};
+use webgate_core::{
+    ChatCompletionChunk, ChatCompletionRequest, ImageGenerationRequest, WebGateError,
+};
 
 pub mod presets;
 pub mod webchat;
@@ -64,6 +66,17 @@ pub trait ProviderAdapter: Send + Sync {
             Some(&reply.text),
             Some("stop"),
         )])
+    }
+    /// Generate image bytes for a prompt. The default implementation reports
+    /// the capability as unsupported; providers that declare
+    /// `image_generation` override this.
+    async fn generate_image(
+        &self,
+        _request: ImageGenerationRequest,
+    ) -> Result<Vec<u8>, WebGateError> {
+        Err(WebGateError::UnsupportedCapability(
+            "image generation".to_string(),
+        ))
     }
 }
 

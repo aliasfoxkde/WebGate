@@ -309,6 +309,31 @@ pub fn constant_time_eq(a: &str, b: &str) -> bool {
     acc == 0
 }
 
+/// Request for provider-backed image generation.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ImageGenerationRequest {
+    pub model: String,
+    pub prompt: String,
+    #[serde(default)]
+    pub n: Option<u32>,
+    pub size: Option<String>,
+}
+
+/// One generated image. Bytes live in the artifact store; the reply carries
+/// only the artifact reference and integrity metadata.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ImageAsset {
+    pub artifact_id: Option<Id>,
+    pub content_type: String,
+    pub size_bytes: u64,
+    pub sha256: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ImageGenerationReply {
+    pub images: Vec<ImageAsset>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
