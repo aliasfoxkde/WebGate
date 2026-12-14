@@ -72,7 +72,7 @@ Exit: independently managed service behind Amortyx or direct local clients.
 - [ ] Optional local search/vector index.
 - [ ] Ladybird/Obscura backends where capabilities justify them.
 - [x] Image/audio/video provider capabilities and artifacts.
-- [ ] Multi-user identity/session isolation.
+- [x] Multi-user identity/session isolation.
 - [ ] Reproducible multi-platform releases and containers.
 
 Priority rule: do not add provider logos before runtime, recovery, evidence, security, and testing contracts are solid.

@@ -306,6 +306,35 @@ impl SessionStore {
     pub fn list(&self) -> Vec<Session> {
         self.sessions.read().values().cloned().collect()
     }
+
+    /// Get a session only when it belongs to `owner`. Returns `None` for
+    /// unknown sessions and for sessions owned by another identity.
+    pub fn get_for_owner(&self, session_id: Id, owner: &str) -> Option<Session> {
+        self.sessions
+            .read()
+            .get(&session_id)
+            .filter(|s| s.owner == owner)
+            .cloned()
+    }
+
+    /// Remove a session only when it belongs to `owner`.
+    pub fn remove_for_owner(&self, session_id: Id, owner: &str) -> Option<Session> {
+        let mut sessions = self.sessions.write();
+        match sessions.get(&session_id) {
+            Some(s) if s.owner == owner => sessions.remove(&session_id),
+            _ => None,
+        }
+    }
+
+    /// List sessions belonging to `owner`.
+    pub fn list_for_owner(&self, owner: &str) -> Vec<Session> {
+        self.sessions
+            .read()
+            .values()
+            .filter(|s| s.owner == owner)
+            .cloned()
+            .collect()
+    }
 }
 
 /// Recovery state machine for conservative remote submission handling.
@@ -497,6 +526,36 @@ mod tests {
         let removed = store.remove(session_id).unwrap();
         assert_eq!(removed.session_id, session_id);
         assert!(store.get(session_id).is_none());
+    }
+
+    #[test]
+    fn session_store_owner_scoping() {
+        let store = SessionStore::new();
+        let alice = Session {
+            session_id: uuid::Uuid::new_v4(),
+            owner: "alice".to_string(),
+            profile_key: None,
+            created_at: "2026-01-01T00:00:00Z".to_string(),
+            expires_at: None,
+            metadata: serde_json::json!({}),
+        };
+        let bob = Session {
+            session_id: uuid::Uuid::new_v4(),
+            owner: "bob".to_string(),
+            profile_key: None,
+            created_at: "2026-01-01T00:00:00Z".to_string(),
+            expires_at: None,
+            metadata: serde_json::json!({}),
+        };
+        store.insert(alice.clone());
+        store.insert(bob.clone());
+        assert!(store.get_for_owner(alice.session_id, "alice").is_some());
+        assert!(store.get_for_owner(alice.session_id, "bob").is_none());
+        assert_eq!(store.list_for_owner("alice").len(), 1);
+        assert!(store.remove_for_owner(alice.session_id, "bob").is_none());
+        assert!(store.get(alice.session_id).is_some());
+        assert!(store.remove_for_owner(alice.session_id, "alice").is_some());
+        assert!(store.get(alice.session_id).is_none());
     }
 
     #[test]
