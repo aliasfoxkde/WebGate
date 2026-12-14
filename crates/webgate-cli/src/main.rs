@@ -285,18 +285,22 @@ fn build_runtime(config: &FileConfig) -> WebGateRuntime {
         None
     };
 
-    let scheduler = Scheduler::new(
-        RuntimeLimits::new(
-            std::env::var("WEBGATE_MAX_CHAT")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(8),
-            std::env::var("WEBGATE_MAX_RESEARCH")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(8),
+    let budgets = webgate_runtime::WorkloadBudgets {
+        chat: (
+            env_usize("WEBGATE_BUDGET_CHAT_MIN", 2),
+            env_usize("WEBGATE_MAX_CHAT", 8),
+        ),
+        research: (
+            env_usize("WEBGATE_BUDGET_RESEARCH_MIN", 2),
+            env_usize("WEBGATE_MAX_RESEARCH", 8),
+        ),
+        browser: (
+            env_usize("WEBGATE_BUDGET_BROWSER_MIN", 1),
             config.browser.max_sessions,
         ),
+    };
+    let scheduler = Scheduler::new(
+        RuntimeLimits::from_budgets(&budgets),
         Duration::from_secs(config.server.request_timeout_seconds),
     );
 
@@ -446,4 +450,12 @@ async fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Parse an environment variable as a usize, falling back to a default.
+fn env_usize(key: &str, default: usize) -> usize {
+    std::env::var(key)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
 }
