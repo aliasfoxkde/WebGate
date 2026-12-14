@@ -33,7 +33,7 @@ Exit: fake adapters exercise routing, jobs, cancellation, recovery without exter
 - [x] Generic selector-based adapter for simple web chats.
 - [x] Provider-specific send correlation/completion detection.
 - [x] Initial ChatGPT and Gemini adapters; then Claude, DeepSeek, Grok, Kimi, GLM as independently tested adapters.
-- [ ] Image provider and artifact validation contracts.
+- [x] Image provider and artifact validation contracts.
 
 Exit: one provider handles streaming/non-streaming requests with session isolation, quota detection, and safe recovery.
 
@@ -47,7 +47,7 @@ Exit: one provider handles streaming/non-streaming requests with session isolati
 - [x] Reddit connector via authorized API.
 - [x] X connector via operator-authorized API.
 - [x] Multi-source research jobs and evidence export.
-- [ ] Screenshot/PDF/image/raw-page artifact storage.
+- [x] Screenshot/PDF/image/raw-page artifact storage.
 
 Exit: research job retrieves from two connector classes and returns cited normalized records independently of synthesis.
 
@@ -55,7 +55,7 @@ Exit: research job retrieves from two connector classes and returns cited normal
 
 - [x] OpenAI chat compatibility and SSE tests.
 - [x] Model/provider/connector discovery.
-- [ ] Async research/image/crawl endpoints.
+- [x] Async research/image/crawl endpoints.
 - [x] Native MCP stdio tools on shared runtime.
 - [x] MCP Streamable HTTP with authentication.
 - [x] Auth, audit, and SSRF controls (bearer auth, egress policy, redacted audit log).
