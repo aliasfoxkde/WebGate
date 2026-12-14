@@ -8,9 +8,11 @@ use tokio::task::JoinHandle;
 use webgate_core::{Job, JobKind, WebGateError};
 
 pub mod artifact;
+pub mod cache;
 pub mod orchestrator;
 
 pub use artifact::{ArtifactKind, ArtifactMeta, ArtifactStore};
+pub use cache::TtlCache;
 pub use orchestrator::WebGateRuntime;
 
 #[derive(Clone)]

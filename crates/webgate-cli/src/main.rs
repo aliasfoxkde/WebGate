@@ -146,11 +146,24 @@ struct ProvidersFileConfig {
     enabled: Vec<String>,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Deserialize)]
 #[serde(default)]
 struct StorageFileConfig {
     database_url: String,
     artifact_root: String,
+    artifact_retention_secs: u64,
+    artifact_max_bytes: u64,
+}
+
+impl Default for StorageFileConfig {
+    fn default() -> Self {
+        Self {
+            database_url: String::new(),
+            artifact_root: "./data/artifacts".to_string(),
+            artifact_retention_secs: 7 * 24 * 60 * 60,
+            artifact_max_bytes: 1024 * 1024 * 1024,
+        }
+    }
 }
 
 /// Load the config file. Returns defaults when no file is present.
@@ -291,16 +304,49 @@ fn build_runtime(config: &FileConfig) -> WebGateRuntime {
         Ok(path) if !path.is_empty() => JobStore::new_with_path(PathBuf::from(path)),
         _ => JobStore::default(),
     };
+    let artifacts = webgate_runtime::ArtifactStore::with_retention(
+        PathBuf::from(&config.storage.artifact_root),
+        Duration::from_secs(config.storage.artifact_retention_secs),
+        config.storage.artifact_max_bytes,
+    );
+    let cache_ttl = std::env::var("WEBGATE_CACHE_TTL_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(30);
+    let cache = webgate_runtime::TtlCache::new(
+        Duration::from_secs(cache_ttl),
+        std::env::var("WEBGATE_CACHE_MAX_ENTRIES")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(256),
+    );
     WebGateRuntime::new_with_job_store(providers, connectors, scheduler, crawl4ai, jobs)
+        .with_artifacts(artifacts)
+        .with_cache(cache)
 }
 
 fn api_config(config: &FileConfig) -> ApiConfig {
+    let token_scopes = std::env::var("WEBGATE_API_TOKEN_SCOPES")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            s.split(',')
+                .filter_map(|scope| match scope.trim() {
+                    "read" => Some(webgate_api::Scope::Read),
+                    "write" => Some(webgate_api::Scope::Write),
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     ApiConfig {
         auth_token: std::env::var("WEBGATE_API_TOKEN")
             .ok()
             .filter(|t| !t.is_empty()),
+        token_scopes,
         egress: EgressPolicy::default(),
         max_request_bytes: config.server.max_request_bytes,
+        max_artifact_bytes: config.storage.artifact_max_bytes,
     }
 }
 

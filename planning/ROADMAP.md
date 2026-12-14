@@ -59,7 +59,7 @@ Exit: research job retrieves from two connector classes and returns cited normal
 - [x] Native MCP stdio tools on shared runtime.
 - [x] MCP Streamable HTTP with authentication.
 - [x] Auth, audit, and SSRF controls (bearer auth, egress policy, redacted audit log).
-- [ ] Scopes, upload/download and retention controls.
+- [x] Scopes, upload/download and retention controls.
 - [x] Metrics, readiness, tracing, redacted logs.
 - [x] systemd and Docker deployment examples.
 
@@ -68,10 +68,10 @@ Exit: independently managed service behind Amortyx or direct local clients.
 ## Phase 5 — Optimization and extensions
 
 - [ ] Workload-specific resource budgets and adaptive concurrency.
-- [ ] Fetch/extraction cache and safe idempotent request cache.
+- [x] Fetch/extraction cache and safe idempotent request cache.
 - [ ] Optional local search/vector index.
 - [ ] Ladybird/Obscura backends where capabilities justify them.
-- [ ] Image/audio/video provider capabilities and artifacts.
+- [x] Image/audio/video provider capabilities and artifacts.
 - [ ] Multi-user identity/session isolation.
 - [ ] Reproducible multi-platform releases and containers.
 

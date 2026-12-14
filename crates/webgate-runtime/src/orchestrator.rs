@@ -9,10 +9,15 @@ use std::sync::Arc;
 
 use webgate_connectors::{ConnectorRegistry, EvidenceRecord, SearchRequest};
 use webgate_core::evidence::{canonicalize_url, content_hash};
-use webgate_core::{ChatCompletionChunk, ChatCompletionRequest, JobKind, WebGateError};
+use webgate_core::{
+    ChatCompletionChunk, ChatCompletionRequest, ImageAsset, ImageGenerationReply,
+    ImageGenerationRequest, Job, JobKind, WebGateError,
+};
 use webgate_providers::{ProviderRegistry, ProviderReply};
 
-use crate::{CircuitBreaker, JobStore, Scheduler, SessionStore};
+use crate::{
+    ArtifactKind, ArtifactStore, CircuitBreaker, JobStore, Scheduler, SessionStore, TtlCache,
+};
 
 /// The WebGate runtime. HTTP, CLI, and MCP facades must call this layer.
 #[derive(Clone)]
@@ -24,6 +29,8 @@ pub struct WebGateRuntime {
     sessions: SessionStore,
     crawl4ai: Option<Arc<webgate_connectors::Crawl4AiClient>>,
     circuit_breaker: CircuitBreaker,
+    artifacts: Option<ArtifactStore>,
+    cache: TtlCache,
 }
 
 impl WebGateRuntime {
@@ -41,7 +48,27 @@ impl WebGateRuntime {
             sessions: SessionStore::default(),
             crawl4ai,
             circuit_breaker: CircuitBreaker::new(5),
+            artifacts: None,
+            cache: TtlCache::disabled(),
         }
+    }
+
+    /// Attach an artifact store. Generated images and uploaded artifacts are
+    /// persisted here; without one, image generation returns integrity
+    /// metadata only.
+    pub fn with_artifacts(mut self, store: ArtifactStore) -> Self {
+        self.artifacts = Some(store);
+        self
+    }
+
+    /// Set the TTL cache for idempotent fetch/research reads. Zero disables.
+    pub fn with_cache(mut self, cache: TtlCache) -> Self {
+        self.cache = cache;
+        self
+    }
+
+    pub fn artifacts(&self) -> Option<&ArtifactStore> {
+        self.artifacts.as_ref()
     }
 
     /// Create a runtime with a pre-configured job store (e.g., file-backed).
@@ -60,6 +87,8 @@ impl WebGateRuntime {
             sessions: SessionStore::default(),
             crawl4ai,
             circuit_breaker: CircuitBreaker::new(5),
+            artifacts: None,
+            cache: TtlCache::disabled(),
         }
     }
 
@@ -140,6 +169,13 @@ impl WebGateRuntime {
                 "connector {connector_id} is not registered"
             ))
         })?;
+        // Idempotent read: cache successful research results.
+        let cache_key = format!("research:{connector_id}:{query}:{limit}");
+        if let Some(cached) = self.cache.get(&cache_key) {
+            if let Ok(records) = serde_json::from_str::<Vec<EvidenceRecord>>(&cached) {
+                return Ok(records);
+            }
+        }
         let records = connector
             .search(SearchRequest {
                 query: query.to_string(),
@@ -147,7 +183,11 @@ impl WebGateRuntime {
                 cursor: None,
             })
             .await?;
-        Ok(records.into_iter().map(normalize_record).collect())
+        let records: Vec<EvidenceRecord> = records.into_iter().map(normalize_record).collect();
+        if let Ok(json) = serde_json::to_string(&records) {
+            self.cache.insert(cache_key, json);
+        }
+        Ok(records)
     }
 
     /// Fetch a single piece of evidence from a source connector.
@@ -161,8 +201,19 @@ impl WebGateRuntime {
                 "connector {connector_id} is not registered"
             ))
         })?;
+        // Idempotent read: cache successful fetch results.
+        let cache_key = format!("fetch:{connector_id}:{url}");
+        if let Some(cached) = self.cache.get(&cache_key) {
+            if let Ok(record) = serde_json::from_str::<EvidenceRecord>(&cached) {
+                return Ok(record);
+            }
+        }
         let record = connector.fetch(url).await?;
-        Ok(normalize_record(record))
+        let record = normalize_record(record);
+        if let Ok(json) = serde_json::to_string(&record) {
+            self.cache.insert(cache_key, json);
+        }
+        Ok(record)
     }
 
     /// Crawl a URL using the Crawl4AI sidecar.
@@ -174,6 +225,142 @@ impl WebGateRuntime {
             WebGateError::BackendNotConfigured("Crawl4AI sidecar is not configured".to_string())
         })?;
         client.crawl(url.as_str()).await
+    }
+
+    /// Generate image bytes through the provider named by the model prefix.
+    /// When an artifact store is attached, bytes are persisted and the reply
+    /// references the artifact; otherwise only integrity metadata is returned.
+    pub async fn generate_image(
+        &self,
+        request: ImageGenerationRequest,
+    ) -> Result<ImageGenerationReply, WebGateError> {
+        let _permit = self.scheduler.acquire(JobKind::ImageGeneration).await?;
+        let provider = self.route_provider(&request.model)?;
+        if !provider.descriptor().capabilities.image_generation {
+            return Err(WebGateError::UnsupportedCapability(
+                "image generation".to_string(),
+            ));
+        }
+        let bytes = provider.generate_image(request).await?;
+        let sha256 = content_hash(&bytes);
+        let size_bytes = bytes.len() as u64;
+        let artifact_id = match &self.artifacts {
+            Some(store) => {
+                let meta = store
+                    .store(
+                        None,
+                        ArtifactKind::Image,
+                        "generated.png",
+                        "image/png",
+                        bytes,
+                    )
+                    .await?;
+                Some(meta.artifact_id)
+            }
+            None => None,
+        };
+        Ok(ImageGenerationReply {
+            images: vec![ImageAsset {
+                artifact_id,
+                content_type: "image/png".to_string(),
+                size_bytes,
+                sha256,
+            }],
+        })
+    }
+
+    /// Submit an asynchronous job. The job is inserted into the store and
+    /// executed on a spawned task; poll `/v1/jobs/{id}` for the result.
+    pub fn submit_job(
+        &self,
+        kind: JobKind,
+        request: serde_json::Value,
+    ) -> Result<Job, WebGateError> {
+        let job = Job {
+            job_id: uuid::Uuid::new_v4(),
+            kind: kind.clone(),
+            state: webgate_core::OperationState::Accepted,
+            created_at: chrono::Utc::now().to_rfc3339(),
+            updated_at: chrono::Utc::now().to_rfc3339(),
+            correlation_id: None,
+            request,
+            result: None,
+            error: None,
+        };
+        self.jobs.insert(job.clone());
+        let runtime = self.clone();
+        tokio::spawn(async move {
+            let _ = runtime.run_job(job.job_id, kind).await;
+        });
+        Ok(job)
+    }
+
+    /// Execute a submitted job and record its outcome.
+    async fn run_job(&self, job_id: uuid::Uuid, kind: JobKind) -> Result<(), String> {
+        let job = match self.jobs.get(job_id) {
+            Some(job) => job,
+            None => return Ok(()),
+        };
+        let result = match kind {
+            JobKind::ChatCompletion => {
+                let request: ChatCompletionRequest =
+                    serde_json::from_value(job.request).map_err(|e| e.to_string())?;
+                let reply = self.chat(request).await.map_err(|e| e.to_string())?;
+                serde_json::to_value(reply).map_err(|e| e.to_string())
+            }
+            JobKind::Research => {
+                let connector = job
+                    .request
+                    .get("connector")
+                    .and_then(|v| v.as_str())
+                    .ok_or("missing connector")?;
+                let query = job
+                    .request
+                    .get("query")
+                    .and_then(|v| v.as_str())
+                    .ok_or("missing query")?;
+                let limit = job
+                    .request
+                    .get("limit")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(10) as u32;
+                let records = self
+                    .research(connector, query, limit)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                serde_json::to_value(records).map_err(|e| e.to_string())
+            }
+            JobKind::Crawl => {
+                let url = job
+                    .request
+                    .get("url")
+                    .and_then(|v| v.as_str())
+                    .ok_or("missing url")?;
+                let url = url::Url::parse(url).map_err(|e| e.to_string())?;
+                let output = self.crawl(url).await.map_err(|e| e.to_string())?;
+                serde_json::to_value(output).map_err(|e| e.to_string())
+            }
+            JobKind::ImageGeneration => {
+                let request: ImageGenerationRequest =
+                    serde_json::from_value(job.request).map_err(|e| e.to_string())?;
+                let reply = self
+                    .generate_image(request)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                serde_json::to_value(reply).map_err(|e| e.to_string())
+            }
+            other => Err(format!("job kind {other:?} is not runnable")),
+        };
+        match result {
+            Ok(value) => {
+                let _ = self.jobs.update_result(job_id, value);
+                Ok(())
+            }
+            Err(message) => {
+                let _ = self.jobs.update_error(job_id, message.clone());
+                Err(message)
+            }
+        }
     }
 
     fn route_provider(

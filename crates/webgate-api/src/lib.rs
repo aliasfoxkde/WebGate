@@ -27,19 +27,35 @@ pub struct ApiConfig {
     /// `Authorization: Bearer <token>`. When `None`, auth is disabled, which is
     /// only appropriate for a loopback bind.
     pub auth_token: Option<String>,
+    /// Scopes granted to the bearer token. When empty, the token has full
+    /// access (backward compatible). Read routes require `read`; mutating
+    /// routes require `write`.
+    pub token_scopes: Vec<Scope>,
     /// Egress policy applied to URL-fetching endpoints.
     pub egress: EgressPolicy,
     /// Maximum accepted request body size in bytes. Requests larger than this
     /// are rejected with 413 before the body is fully buffered.
     pub max_request_bytes: usize,
+    /// Maximum accepted artifact upload size in bytes.
+    pub max_artifact_bytes: u64,
+}
+
+/// Token scope. A token with no configured scopes has both.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Scope {
+    Read,
+    Write,
 }
 
 impl Default for ApiConfig {
     fn default() -> Self {
         Self {
             auth_token: None,
+            token_scopes: Vec::new(),
             egress: EgressPolicy::default(),
             max_request_bytes: 16 * 1024 * 1024,
+            max_artifact_bytes: 64 * 1024 * 1024,
         }
     }
 }
@@ -133,9 +149,15 @@ pub fn router(runtime: WebGateRuntime, config: ApiConfig) -> Router {
         .route("/v1/research", post(research))
         .route("/v1/fetch", post(fetch))
         .route("/v1/crawl", post(crawl))
+        .route("/v1/images/generations", post(images_generations))
         .route("/v1/audit", get(audit_entries))
-        .route("/v1/jobs", get(list_jobs))
+        .route("/v1/jobs", get(list_jobs).post(submit_job))
         .route("/v1/jobs/{id}", get(get_job))
+        .route("/v1/artifacts", get(list_artifacts).post(upload_artifact))
+        .route(
+            "/v1/artifacts/{id}",
+            get(download_artifact).delete(delete_artifact),
+        )
         .layer(axum::extract::DefaultBodyLimit::max(max_request_bytes))
         .with_state(state)
 }
@@ -576,6 +598,33 @@ fn ensure_authorized(headers: &HeaderMap, config: &ApiConfig) -> Result<(), Resp
     }
 }
 
+/// Enforce the bearer token plus the required scope. A token with no
+/// configured scopes has both read and write.
+fn ensure_authorized_scope(
+    headers: &HeaderMap,
+    config: &ApiConfig,
+    required: Scope,
+) -> Result<(), Response> {
+    ensure_authorized(headers, config)?;
+    if config.token_scopes.is_empty() {
+        return Ok(());
+    }
+    if config.token_scopes.contains(&required) {
+        return Ok(());
+    }
+    Err((
+        StatusCode::FORBIDDEN,
+        Json(OpenAiErrorEnvelope {
+            error: OpenAiError {
+                message: format!("token lacks the {:?} scope", required),
+                error_type: "permission_error".to_string(),
+                code: Some("insufficient_scope".to_string()),
+            },
+        }),
+    )
+        .into_response())
+}
+
 /// Format chunks as a `text/event-stream` body. The runtime currently collects
 /// chunks before responding; true incremental streaming arrives with providers
 /// that support token-level streaming.
@@ -673,6 +722,348 @@ async fn get_job(
             }),
         )
             .into_response(),
+    }
+}
+
+/// Request body for `POST /v1/jobs`.
+#[derive(serde::Deserialize)]
+pub struct SubmitJobRequest {
+    pub kind: String,
+    pub request: serde_json::Value,
+}
+
+/// Submit an asynchronous job (research, crawl, image, chat).
+async fn submit_job(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Json(req): Json<SubmitJobRequest>,
+) -> Response {
+    let request_id = Uuid::new_v4().to_string();
+    if let Err(resp) = ensure_authorized_scope(&headers, &state.config, Scope::Write) {
+        state.record_audit(
+            &request_id,
+            "jobs",
+            None,
+            OutcomeClass::PolicyDenied,
+            "deny: unauthorized",
+        );
+        return resp;
+    }
+    let kind = match req.kind.as_str() {
+        "research" => webgate_core::JobKind::Research,
+        "crawl" => webgate_core::JobKind::Crawl,
+        "image" => webgate_core::JobKind::ImageGeneration,
+        "chat" => webgate_core::JobKind::ChatCompletion,
+        other => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(OpenAiErrorEnvelope {
+                    error: OpenAiError {
+                        message: format!("unknown job kind: {other}"),
+                        error_type: "invalid_request_error".to_string(),
+                        code: Some("invalid_job_kind".to_string()),
+                    },
+                }),
+            )
+                .into_response();
+        }
+    };
+    match state.runtime.submit_job(kind, req.request) {
+        Ok(job) => {
+            state.record_audit(
+                &request_id,
+                "jobs",
+                Some(&req.kind),
+                OutcomeClass::Success,
+                "allow",
+            );
+            (
+                StatusCode::ACCEPTED,
+                Json(serde_json::json!({ "job": job })),
+            )
+                .into_response()
+        }
+        Err(e) => error_response(&e),
+    }
+}
+
+/// Request body for `POST /v1/images/generations`.
+#[derive(serde::Deserialize)]
+pub struct ImageGenerationBody {
+    pub model: String,
+    pub prompt: String,
+    #[serde(default)]
+    pub n: Option<u32>,
+    #[serde(default)]
+    pub size: Option<String>,
+}
+
+/// Generate images through a provider with the image_generation capability.
+async fn images_generations(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Json(req): Json<ImageGenerationBody>,
+) -> Response {
+    let request_id = Uuid::new_v4().to_string();
+    if let Err(resp) = ensure_authorized_scope(&headers, &state.config, Scope::Write) {
+        state.record_audit(
+            &request_id,
+            "images",
+            Some(&req.model),
+            OutcomeClass::PolicyDenied,
+            "deny: unauthorized",
+        );
+        return resp;
+    }
+    let request = webgate_core::ImageGenerationRequest {
+        model: req.model.clone(),
+        prompt: req.prompt,
+        n: req.n,
+        size: req.size,
+    };
+    match state.runtime.generate_image(request).await {
+        Ok(reply) => {
+            state.record_audit(
+                &request_id,
+                "images",
+                Some(&req.model),
+                OutcomeClass::Success,
+                "allow",
+            );
+            Json(serde_json::json!({ "images": reply.images })).into_response()
+        }
+        Err(e) => {
+            state.record_audit(
+                &request_id,
+                "images",
+                Some(&req.model),
+                outcome_class(&e),
+                "allow",
+            );
+            error_response(&e)
+        }
+    }
+}
+
+/// List stored artifacts.
+async fn list_artifacts(State(state): State<ApiState>, headers: HeaderMap) -> Response {
+    if let Err(resp) = ensure_authorized_scope(&headers, &state.config, Scope::Read) {
+        return resp;
+    }
+    let Some(store) = state.runtime.artifacts() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(OpenAiErrorEnvelope {
+                error: OpenAiError {
+                    message: "artifact storage is not configured".to_string(),
+                    error_type: "server_error".to_string(),
+                    code: Some("artifact_store_unavailable".to_string()),
+                },
+            }),
+        )
+            .into_response();
+    };
+    let artifacts = store.list(None).await;
+    Json(serde_json::json!({ "artifacts": artifacts })).into_response()
+}
+
+/// Upload an artifact. The body is raw bytes; metadata comes from headers.
+async fn upload_artifact(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let request_id = Uuid::new_v4().to_string();
+    if let Err(resp) = ensure_authorized_scope(&headers, &state.config, Scope::Write) {
+        state.record_audit(
+            &request_id,
+            "artifacts",
+            None,
+            OutcomeClass::PolicyDenied,
+            "deny: unauthorized",
+        );
+        return resp;
+    }
+    let Some(store) = state.runtime.artifacts() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(OpenAiErrorEnvelope {
+                error: OpenAiError {
+                    message: "artifact storage is not configured".to_string(),
+                    error_type: "server_error".to_string(),
+                    code: Some("artifact_store_unavailable".to_string()),
+                },
+            }),
+        )
+            .into_response();
+    };
+    if body.len() as u64 > state.config.max_artifact_bytes {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(OpenAiErrorEnvelope {
+                error: OpenAiError {
+                    message: format!(
+                        "artifact exceeds max size of {} bytes",
+                        state.config.max_artifact_bytes
+                    ),
+                    error_type: "invalid_request_error".to_string(),
+                    code: Some("artifact_too_large".to_string()),
+                },
+            }),
+        )
+            .into_response();
+    }
+    let filename = headers
+        .get("x-artifact-filename")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("artifact.bin");
+    let content_type = headers
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("application/octet-stream");
+    let kind = webgate_runtime::ArtifactKind::from_content_type(content_type);
+    match store
+        .store(None, kind, filename, content_type, body.to_vec())
+        .await
+    {
+        Ok(meta) => {
+            state.record_audit(
+                &request_id,
+                "artifacts",
+                Some(filename),
+                OutcomeClass::Success,
+                "allow",
+            );
+            (
+                StatusCode::CREATED,
+                Json(serde_json::json!({ "artifact": meta })),
+            )
+                .into_response()
+        }
+        Err(e) => error_response(&e),
+    }
+}
+
+/// Download an artifact by id.
+async fn download_artifact(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Response {
+    if let Err(resp) = ensure_authorized_scope(&headers, &state.config, Scope::Read) {
+        return resp;
+    }
+    let Some(store) = state.runtime.artifacts() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(OpenAiErrorEnvelope {
+                error: OpenAiError {
+                    message: "artifact storage is not configured".to_string(),
+                    error_type: "server_error".to_string(),
+                    code: Some("artifact_store_unavailable".to_string()),
+                },
+            }),
+        )
+            .into_response();
+    };
+    let artifact_id = match uuid::Uuid::parse_str(&id) {
+        Ok(id) => id,
+        Err(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(OpenAiErrorEnvelope {
+                    error: OpenAiError {
+                        message: "invalid artifact id".to_string(),
+                        error_type: "invalid_request_error".to_string(),
+                        code: Some("invalid_artifact_id".to_string()),
+                    },
+                }),
+            )
+                .into_response();
+        }
+    };
+    match store.meta(artifact_id).await {
+        Some(meta) => match store.retrieve(artifact_id).await {
+            Ok(bytes) => (
+                StatusCode::OK,
+                [(axum::http::header::CONTENT_TYPE, meta.content_type.as_str())],
+                bytes,
+            )
+                .into_response(),
+            Err(e) => error_response(&e),
+        },
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(OpenAiErrorEnvelope {
+                error: OpenAiError {
+                    message: format!("artifact {id} not found"),
+                    error_type: "invalid_request_error".to_string(),
+                    code: Some("artifact_not_found".to_string()),
+                },
+            }),
+        )
+            .into_response(),
+    }
+}
+
+/// Delete an artifact by id.
+async fn delete_artifact(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Response {
+    let request_id = Uuid::new_v4().to_string();
+    if let Err(resp) = ensure_authorized_scope(&headers, &state.config, Scope::Write) {
+        state.record_audit(
+            &request_id,
+            "artifacts",
+            None,
+            OutcomeClass::PolicyDenied,
+            "deny: unauthorized",
+        );
+        return resp;
+    }
+    let Some(store) = state.runtime.artifacts() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(OpenAiErrorEnvelope {
+                error: OpenAiError {
+                    message: "artifact storage is not configured".to_string(),
+                    error_type: "server_error".to_string(),
+                    code: Some("artifact_store_unavailable".to_string()),
+                },
+            }),
+        )
+            .into_response();
+    };
+    let artifact_id = match uuid::Uuid::parse_str(&id) {
+        Ok(id) => id,
+        Err(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(OpenAiErrorEnvelope {
+                    error: OpenAiError {
+                        message: "invalid artifact id".to_string(),
+                        error_type: "invalid_request_error".to_string(),
+                        code: Some("invalid_artifact_id".to_string()),
+                    },
+                }),
+            )
+                .into_response();
+        }
+    };
+    match store.delete(artifact_id).await {
+        Ok(()) => {
+            state.record_audit(
+                &request_id,
+                "artifacts",
+                Some(&id),
+                OutcomeClass::Success,
+                "allow",
+            );
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Err(e) => error_response(&e),
     }
 }
 
@@ -779,8 +1170,10 @@ mod tests {
     async fn auth_rejects_missing_token() {
         let config = ApiConfig {
             auth_token: Some("secret".to_string()),
+            token_scopes: Vec::new(),
             egress: EgressPolicy::default(),
             max_request_bytes: 1024 * 1024,
+            max_artifact_bytes: 64 * 1024 * 1024,
         };
         let app = router(test_runtime(), config);
         let req = Request::builder()
@@ -795,8 +1188,10 @@ mod tests {
     async fn auth_accepts_valid_token() {
         let config = ApiConfig {
             auth_token: Some("secret".to_string()),
+            token_scopes: Vec::new(),
             egress: EgressPolicy::default(),
             max_request_bytes: 1024 * 1024,
+            max_artifact_bytes: 64 * 1024 * 1024,
         };
         let app = router(test_runtime(), config);
         let req = Request::builder()
@@ -812,8 +1207,10 @@ mod tests {
     async fn health_is_public_even_with_auth() {
         let config = ApiConfig {
             auth_token: Some("secret".to_string()),
+            token_scopes: Vec::new(),
             egress: EgressPolicy::default(),
             max_request_bytes: 1024 * 1024,
+            max_artifact_bytes: 64 * 1024 * 1024,
         };
         let app = router(test_runtime(), config);
         let req = Request::builder()
