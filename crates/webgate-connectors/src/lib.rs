@@ -98,6 +98,86 @@ impl ConnectorRegistry {
     }
 }
 
+/// Simple in-memory search index over evidence records.
+///
+/// Supports keyword search (case-insensitive substring match on title and
+/// markdown) and returns results ranked by relevance (title match > body
+/// match). This is a lightweight local-first index; no external vector DB
+/// required.
+#[derive(Clone, Default)]
+pub struct LocalSearchIndex {
+    records: Arc<RwLock<Vec<EvidenceRecord>>>,
+}
+
+impl LocalSearchIndex {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Insert or replace a record by `evidence_id`.
+    pub fn upsert(&self, record: EvidenceRecord) {
+        let mut records = self.records.write();
+        if let Some(pos) = records
+            .iter()
+            .position(|r| r.evidence_id == record.evidence_id)
+        {
+            records[pos] = record;
+        } else {
+            records.push(record);
+        }
+    }
+
+    /// Remove a record by `evidence_id`. Returns true if removed.
+    pub fn remove(&self, evidence_id: &str) -> bool {
+        let mut records = self.records.write();
+        let before = records.len();
+        records.retain(|r| r.evidence_id != evidence_id);
+        records.len() < before
+    }
+
+    /// Search records by query. Returns up to `limit` results ranked by
+    /// relevance: title matches first, then body matches.
+    pub fn search(&self, query: &str, limit: usize) -> Vec<EvidenceRecord> {
+        let query_lower = query.to_lowercase();
+        let records = self.records.read();
+        let mut title_matches = Vec::new();
+        let mut body_matches = Vec::new();
+
+        for record in records.iter() {
+            let title_hit = record
+                .title
+                .as_ref()
+                .map(|t| t.to_lowercase().contains(&query_lower))
+                .unwrap_or(false);
+            let body_hit = record
+                .markdown
+                .as_ref()
+                .map(|m| m.to_lowercase().contains(&query_lower))
+                .unwrap_or(false);
+
+            if title_hit {
+                title_matches.push(record.clone());
+            } else if body_hit {
+                body_matches.push(record.clone());
+            }
+        }
+
+        title_matches.extend(body_matches);
+        title_matches.truncate(limit);
+        title_matches
+    }
+
+    /// Number of indexed records.
+    pub fn len(&self) -> usize {
+        self.records.read().len()
+    }
+
+    /// True if the index is empty.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -162,5 +242,105 @@ mod tests {
         assert!(registry.get("enabled").is_some());
         assert!(registry.get("disabled").is_none());
         assert_eq!(registry.list().len(), 1);
+    }
+
+    #[test]
+    fn local_search_index_upsert_and_search() {
+        let index = LocalSearchIndex::new();
+        let url = Url::parse("https://example.com/1").unwrap();
+        index.upsert(EvidenceRecord {
+            evidence_id: "ev-1".to_string(),
+            connector_id: "test".to_string(),
+            source_id: None,
+            canonical_url: url.clone(),
+            title: Some("Rust Programming".to_string()),
+            author: None,
+            published_at: None,
+            retrieved_at: "2026-01-01T00:00:00Z".to_string(),
+            content_type: Some("text/html".to_string()),
+            markdown: Some("# Rust\nRust is a systems language.".to_string()),
+            content_hash: Some("abc".to_string()),
+            metadata: serde_json::json!({}),
+        });
+        index.upsert(EvidenceRecord {
+            evidence_id: "ev-2".to_string(),
+            connector_id: "test".to_string(),
+            source_id: None,
+            canonical_url: url,
+            title: Some("Python Guide".to_string()),
+            author: None,
+            published_at: None,
+            retrieved_at: "2026-01-01T00:00:00Z".to_string(),
+            content_type: Some("text/html".to_string()),
+            markdown: Some("# Python\nPython is a scripting language.".to_string()),
+            content_hash: Some("def".to_string()),
+            metadata: serde_json::json!({}),
+        });
+        assert_eq!(index.len(), 2);
+        let results = index.search("rust", 10);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].evidence_id, "ev-1");
+    }
+
+    #[test]
+    fn local_search_index_title_ranked_first() {
+        let index = LocalSearchIndex::new();
+        let url = Url::parse("https://example.com/1").unwrap();
+        index.upsert(EvidenceRecord {
+            evidence_id: "ev-1".to_string(),
+            connector_id: "test".to_string(),
+            source_id: None,
+            canonical_url: url.clone(),
+            title: Some("Body only".to_string()),
+            author: None,
+            published_at: None,
+            retrieved_at: "2026-01-01T00:00:00Z".to_string(),
+            content_type: Some("text/html".to_string()),
+            markdown: Some("Rust in body".to_string()),
+            content_hash: Some("abc".to_string()),
+            metadata: serde_json::json!({}),
+        });
+        index.upsert(EvidenceRecord {
+            evidence_id: "ev-2".to_string(),
+            connector_id: "test".to_string(),
+            source_id: None,
+            canonical_url: url,
+            title: Some("Rust in title".to_string()),
+            author: None,
+            published_at: None,
+            retrieved_at: "2026-01-01T00:00:00Z".to_string(),
+            content_type: Some("text/html".to_string()),
+            markdown: Some("Body text".to_string()),
+            content_hash: Some("def".to_string()),
+            metadata: serde_json::json!({}),
+        });
+        let results = index.search("rust", 10);
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].evidence_id, "ev-2"); // title match first
+        assert_eq!(results[1].evidence_id, "ev-1"); // body match second
+    }
+
+    #[test]
+    fn local_search_index_remove() {
+        let index = LocalSearchIndex::new();
+        let url = Url::parse("https://example.com/1").unwrap();
+        index.upsert(EvidenceRecord {
+            evidence_id: "ev-1".to_string(),
+            connector_id: "test".to_string(),
+            source_id: None,
+            canonical_url: url,
+            title: Some("Test".to_string()),
+            author: None,
+            published_at: None,
+            retrieved_at: "2026-01-01T00:00:00Z".to_string(),
+            content_type: Some("text/html".to_string()),
+            markdown: Some("Body".to_string()),
+            content_hash: Some("abc".to_string()),
+            metadata: serde_json::json!({}),
+        });
+        assert_eq!(index.len(), 1);
+        assert!(index.remove("ev-1"));
+        assert!(index.is_empty());
+        assert!(!index.remove("ev-1"));
     }
 }
