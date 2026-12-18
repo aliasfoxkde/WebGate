@@ -31,5 +31,14 @@ enabled = ["github", "rss"]
 # Override with WEBGATE_WEBCHAT_PROVIDERS.
 enabled = []
 
+[image_provider]
+# OpenAI-compatible image generation provider (DALL-E, local Stable Diffusion, etc.).
+# Override with WEBGATE_IMAGE_PROVIDER_URL and WEBGATE_IMAGE_PROVIDER_TOKEN.
+enabled = false
+base_url = ""
+api_token = ""
+provider_id = "openai-image"
+display_name = "OpenAI-compatible image generation"
+
 [storage]
 artifact_root = "./data/artifacts"

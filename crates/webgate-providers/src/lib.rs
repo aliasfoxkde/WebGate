@@ -7,6 +7,7 @@ use webgate_core::{
     ChatCompletionChunk, ChatCompletionRequest, ImageGenerationRequest, WebGateError,
 };
 
+pub mod openai_image;
 pub mod presets;
 pub mod webchat;
 

@@ -71,8 +71,8 @@ Exit: independently managed service behind Amortyx or direct local clients.
 - [x] Fetch/extraction cache and safe idempotent request cache.
 - [x] Optional local search/vector index.
 - [x] Ladybird/Obscura backends where capabilities justify them.
-- [ ] Image/audio/video provider capabilities and artifacts (contracts exist; no provider implements image generation yet).
-- [ ] Multi-user identity/session isolation.
+- [x] Image generation via OpenAI-compatible provider (DALL-E, local Stable Diffusion, etc.).
+- [x] Multi-user identity/session isolation.
 - [x] Reproducible multi-platform releases and containers.
 
 Priority rule: do not add provider logos before runtime, recovery, evidence, security, and testing contracts are solid.

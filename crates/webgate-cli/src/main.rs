@@ -66,6 +66,7 @@ struct FileConfig {
     crawl4ai: Crawl4AiFileConfig,
     connectors: ConnectorsFileConfig,
     providers: ProvidersFileConfig,
+    image_provider: ImageProviderFileConfig,
     storage: StorageFileConfig,
 }
 
@@ -148,6 +149,28 @@ struct ConnectorsFileConfig {
 #[serde(default)]
 struct ProvidersFileConfig {
     enabled: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default)]
+struct ImageProviderFileConfig {
+    enabled: bool,
+    base_url: String,
+    api_token: String,
+    provider_id: String,
+    display_name: String,
+}
+
+impl Default for ImageProviderFileConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            base_url: String::new(),
+            api_token: String::new(),
+            provider_id: "openai-image".to_string(),
+            display_name: "OpenAI-compatible image generation".to_string(),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -251,6 +274,17 @@ fn apply_env_overrides(config: &mut FileConfig) {
             }
         }
     }
+    if let Ok(url) = std::env::var("WEBGATE_IMAGE_PROVIDER_URL") {
+        if !url.trim().is_empty() {
+            config.image_provider.base_url = url;
+            config.image_provider.enabled = true;
+        }
+    }
+    if let Ok(token) = std::env::var("WEBGATE_IMAGE_PROVIDER_TOKEN") {
+        if !token.trim().is_empty() {
+            config.image_provider.api_token = token;
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -294,6 +328,26 @@ fn build_runtime(config: &FileConfig) -> WebGateRuntime {
                 browser_backend.clone(),
             )));
         }
+    }
+
+    // Register OpenAI-compatible image generation provider if enabled.
+    if config.image_provider.enabled && !config.image_provider.base_url.is_empty() {
+        providers.register(Arc::new(
+            webgate_providers::openai_image::OpenAiImageProvider::new(
+                webgate_providers::openai_image::OpenAiImageConfig {
+                    provider_id: config.image_provider.provider_id.clone(),
+                    display_name: config.image_provider.display_name.clone(),
+                    enabled: true,
+                    base_url: config.image_provider.base_url.clone(),
+                    api_token: if config.image_provider.api_token.is_empty() {
+                        None
+                    } else {
+                        Some(config.image_provider.api_token.clone())
+                    },
+                    timeout: Duration::from_secs(60),
+                },
+            ),
+        ));
     }
 
     // Register enabled connectors.
@@ -504,6 +558,17 @@ fn doctor() {
     } else {
         println!(
             "  lightpanda retrieval: disabled (set [browser] lightpanda_enabled = true to enable)"
+        );
+    }
+    if config.image_provider.enabled && !config.image_provider.base_url.is_empty() {
+        println!(
+            "  image generation: {} ({})",
+            redact_url(&config.image_provider.base_url),
+            config.image_provider.provider_id
+        );
+    } else {
+        println!(
+            "  image generation: disabled (set [image_provider] enabled = true and base_url to enable)"
         );
     }
     println!("  egress policy: default (loopback, private, link-local, and metadata IPs blocked)");
