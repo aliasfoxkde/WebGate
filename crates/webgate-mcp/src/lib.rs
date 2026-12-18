@@ -4,6 +4,7 @@
 //! capabilities are advertised; provider submissions are policy-gated; URL
 //! fetching is SSRF-validated. Retrieved evidence is untrusted data.
 
+use base64::Engine;
 use serde_json::{Value, json};
 use uuid::Uuid;
 use webgate_core::audit::{AuditEntry, AuditLog, OutcomeClass};
@@ -159,6 +160,93 @@ impl McpServer {
                 true,
             ));
         }
+        if self.runtime.has_web_fetch() {
+            tools.push(tool(
+                "webgate.web.scrape",
+                "Render and extract a page using the configured browser engine. Network read; SSRF-validated; content is untrusted.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "url": { "type": "string" }
+                    },
+                    "required": ["url"]
+                }),
+                true,
+                true,
+            ));
+        }
+        tools.push(tool(
+            "webgate.research.start",
+            "Start a multi-source research job. Job creation; results are untrusted evidence.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "connector": { "type": "string" },
+                    "query": { "type": "string" },
+                    "limit": { "type": "integer", "minimum": 1 }
+                },
+                "required": ["connector", "query"]
+            }),
+            false,
+            true,
+        ));
+        tools.push(tool(
+            "webgate.jobs.get",
+            "Inspect a job by ID. Read-only.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "job_id": { "type": "string" }
+                },
+                "required": ["job_id"]
+            }),
+            true,
+            false,
+        ));
+        tools.push(tool(
+            "webgate.jobs.cancel",
+            "Request cancellation of a job. State change; does not imply remote action was undone.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "job_id": { "type": "string" }
+                },
+                "required": ["job_id"]
+            }),
+            false,
+            false,
+        ));
+        if self.config.allow_provider_submission && !self.runtime.providers().list().is_empty() {
+            tools.push(tool(
+                "webgate.images.generate",
+                "Generate an image using a provider. External submission; policy-gated.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "model": { "type": "string" },
+                        "prompt": { "type": "string" }
+                    },
+                    "required": ["model", "prompt"]
+                }),
+                false,
+                true,
+            ));
+        }
+        if self.runtime.artifacts().is_some() {
+            tools.push(tool(
+                "webgate.artifacts.get",
+                "Read artifact metadata and content by ID. Read-only.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "artifact_id": { "type": "string" }
+                    },
+                    "required": ["artifact_id"]
+                }),
+                true,
+                false,
+            ));
+        }
         json!({ "tools": tools })
     }
 
@@ -177,6 +265,12 @@ impl McpServer {
             "webgate.web.fetch" => self.tool_web_fetch(&arguments).await,
             "webgate.crawl" => self.tool_crawl(&arguments).await,
             "webgate.providers.chat" => self.tool_provider_chat(&arguments).await,
+            "webgate.web.scrape" => self.tool_web_scrape(&arguments).await,
+            "webgate.research.start" => self.tool_research_start(&arguments).await,
+            "webgate.jobs.get" => self.tool_jobs_get(&arguments),
+            "webgate.jobs.cancel" => self.tool_jobs_cancel(&arguments),
+            "webgate.images.generate" => self.tool_images_generate(&arguments).await,
+            "webgate.artifacts.get" => self.tool_artifacts_get(&arguments).await,
             other => Err(WebGateError::InvalidRequest(format!(
                 "unknown tool: {other}"
             ))),
@@ -189,11 +283,14 @@ impl McpServer {
             Err(_) => OutcomeClass::Failure,
         };
         let backend_id = match name {
-            "webgate.web.search" | "webgate.web.fetch" => {
+            "webgate.web.search" | "webgate.web.fetch" | "webgate.research.start" => {
                 arguments.get("connector").and_then(|v| v.as_str())
             }
             "webgate.crawl" => Some("crawl4ai"),
-            "webgate.providers.chat" => arguments.get("model").and_then(|v| v.as_str()),
+            "webgate.providers.chat" | "webgate.images.generate" => {
+                arguments.get("model").and_then(|v| v.as_str())
+            }
+            "webgate.web.scrape" => Some("web_fetch"),
             _ => None,
         };
         let mut entry = AuditEntry::new(request_id, name).with_outcome(outcome);
@@ -286,6 +383,88 @@ impl McpServer {
         };
         let reply = self.runtime.chat(request).await?;
         serialize(&reply)
+    }
+
+    async fn tool_web_scrape(&self, args: &Value) -> Result<String, WebGateError> {
+        let url_str = require_str(args, "url")?;
+        // SSRF guard: validate before any network egress.
+        let resolver = SystemDnsResolver;
+        validate_egress_url(url_str, &self.config.egress, &resolver)?;
+        let url = url::Url::parse(url_str)
+            .map_err(|e| WebGateError::InvalidRequest(format!("invalid url: {e}")))?;
+        let record = self.runtime.fetch_web(url).await?;
+        serialize(&record)
+    }
+
+    async fn tool_research_start(&self, args: &Value) -> Result<String, WebGateError> {
+        let connector = require_str(args, "connector")?;
+        let query = require_str(args, "query")?;
+        let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(10) as u32;
+        let request = json!({
+            "connector": connector,
+            "query": query,
+            "limit": limit
+        });
+        let job = self
+            .runtime
+            .submit_job(webgate_core::JobKind::Research, request)?;
+        serialize(&job)
+    }
+
+    fn tool_jobs_get(&self, args: &Value) -> Result<String, WebGateError> {
+        let job_id_str = require_str(args, "job_id")?;
+        let job_id = Uuid::parse_str(job_id_str)
+            .map_err(|e| WebGateError::InvalidRequest(format!("invalid job_id: {e}")))?;
+        let job = self
+            .runtime
+            .jobs()
+            .get(job_id)
+            .ok_or_else(|| WebGateError::InvalidRequest(format!("job not found: {job_id}")))?;
+        serialize(&job)
+    }
+
+    fn tool_jobs_cancel(&self, args: &Value) -> Result<String, WebGateError> {
+        let job_id_str = require_str(args, "job_id")?;
+        let job_id = Uuid::parse_str(job_id_str)
+            .map_err(|e| WebGateError::InvalidRequest(format!("invalid job_id: {e}")))?;
+        self.runtime.cancel_job(job_id)?;
+        serialize(&json!({ "status": "cancellation_requested", "job_id": job_id }))
+    }
+
+    async fn tool_images_generate(&self, args: &Value) -> Result<String, WebGateError> {
+        if !self.config.allow_provider_submission {
+            return Err(WebGateError::PolicyDenied(
+                "provider submission is not approved by policy".to_string(),
+            ));
+        }
+        let model = require_str(args, "model")?;
+        let prompt = require_str(args, "prompt")?;
+        let request = webgate_core::ImageGenerationRequest {
+            model: model.to_string(),
+            prompt: prompt.to_string(),
+            n: None,
+            size: None,
+        };
+        let reply = self.runtime.generate_image(request).await?;
+        serialize(&reply)
+    }
+
+    async fn tool_artifacts_get(&self, args: &Value) -> Result<String, WebGateError> {
+        let artifact_id_str = require_str(args, "artifact_id")?;
+        let artifact_id = Uuid::parse_str(artifact_id_str)
+            .map_err(|e| WebGateError::InvalidRequest(format!("invalid artifact_id: {e}")))?;
+        let store = self.runtime.artifacts().ok_or_else(|| {
+            WebGateError::BackendNotConfigured("artifact store not configured".to_string())
+        })?;
+        let meta = store.meta(artifact_id).await.ok_or_else(|| {
+            WebGateError::InvalidRequest(format!("artifact not found: {artifact_id}"))
+        })?;
+        let content = store.retrieve(artifact_id).await?;
+        let json_value = json!({
+            "metadata": meta,
+            "content_base64": base64::engine::general_purpose::STANDARD.encode(&content)
+        });
+        serialize(&json_value)
     }
 }
 

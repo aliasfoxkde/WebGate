@@ -14,13 +14,7 @@ Implemented tools (only configured capabilities appear in `tools/list`):
 | `webgate.web.fetch` | Fetch a URL | Network read |
 | `webgate.crawl` | Start a bounded crawl job | Job creation |
 | `webgate.providers.chat` | Provider-backed chat | External submission |
-
-Planned tools (not yet implemented):
-
-| Tool | Purpose | Side effects |
-|---|---|---|
 | `webgate.web.scrape` | Render/extract a page | Network read/browser |
-| `webgate.web.extract` | Extract fields from evidence | Read/compute |
 | `webgate.research.start` | Start multi-source research | Job creation |
 | `webgate.jobs.get` | Inspect job/evidence | Read |
 | `webgate.jobs.cancel` | Request cancellation | State change |
