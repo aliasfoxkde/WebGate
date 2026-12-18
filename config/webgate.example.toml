@@ -12,7 +12,6 @@ level = "info"
 [browser]
 automation_command = "agent-browser"
 headless = true
-session_root = "./data/browser-sessions"
 max_sessions = 4
 operation_timeout_seconds = 120
 

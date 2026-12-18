@@ -70,10 +70,10 @@ impl GenericWebChatAdapter {
             })
             .await?;
 
-        let result = self.drive_conversation(&session, message).await;
-        // Always attempt cleanup; surface the conversation result first.
-        let _ = self.backend.close_session(&session).await;
-        result
+        // The session is intentionally kept alive: its stable name carries the
+        // provider's authenticated browser state (cookies, storage) across
+        // requests. Closing it here would force a fresh login every turn.
+        self.drive_conversation(&session, message).await
     }
 
     async fn drive_conversation(
@@ -361,7 +361,8 @@ mod tests {
         assert!(calls.contains(&"navigate:https://chat.example.com/".to_string()));
         assert!(calls.contains(&"fill:#prompt:hello".to_string()));
         assert!(calls.contains(&"click:#send".to_string()));
-        assert!(calls.iter().any(|c| c == "close_session:sess-1"));
+        // The session stays warm so the provider login survives across turns.
+        assert!(!calls.iter().any(|c| c.starts_with("close_session")));
     }
 
     #[tokio::test]

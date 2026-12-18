@@ -6,7 +6,7 @@
 //! runtime and the supervisor degrades honestly when the engine is absent.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use webgate_core::WebGateError;
 
@@ -22,8 +22,6 @@ pub struct AgentBrowserConfig {
     pub enabled: bool,
     pub timeout: Duration,
     pub max_output_bytes: usize,
-    /// Dedicated profile directory for persistent sessions, if any.
-    pub profile_dir: Option<String>,
 }
 
 impl Default for AgentBrowserConfig {
@@ -33,7 +31,6 @@ impl Default for AgentBrowserConfig {
             enabled: false,
             timeout: Duration::from_secs(30),
             max_output_bytes: 1 << 20,
-            profile_dir: None,
         }
     }
 }
@@ -80,32 +77,35 @@ impl AgentBrowserSupervisor {
         })
     }
 
-    /// Open a session and return its id. The engine assigns the id; this is a
-    /// thin wrapper that requests a new session.
+    /// Open a session and return its name. agent-browser sessions are named
+    /// and created implicitly on first use; a stable name derived from the
+    /// profile key gives each provider an isolated, reusable browser state
+    /// (cookies and storage persist while the engine daemon lives). The
+    /// engine is probed with `session list` so an absent engine fails here
+    /// rather than mid-conversation.
     pub fn open_session(&self, profile_key: Option<&str>) -> Result<String, WebGateError> {
         self.ensure_enabled()?;
-        let profile = self.session_profile(profile_key);
-        let mut args: Vec<&str> = vec!["session", "open"];
-        if let Some(p) = profile.as_deref() {
-            args.push("--profile");
-            args.push(p);
-        }
-        let output = self.run(&args)?;
-        self.expect_success(&output, "open session")?;
-        let session_id = output.stdout.trim().to_string();
-        if session_id.is_empty() {
-            return Err(WebGateError::Upstream(
-                "agent-browser open session returned no id".to_string(),
-            ));
-        }
-        Ok(session_id)
+        let output = self.run(&["session", "list", "--json"])?;
+        self.expect_success(&output, "session list")?;
+        Ok(self.session_name(profile_key))
     }
 
     pub fn close_session(&self, session_id: &str) -> Result<(), WebGateError> {
         self.ensure_enabled()?;
         validate_session_id(session_id)?;
-        let output = self.run(&["session", "close", session_id])?;
+        let output = self.run(&["close", "--session", session_id])?;
         self.expect_success(&output, "close session")?;
+        Ok(())
+    }
+
+    /// Clear and fill an input element.
+    pub fn fill(&self, session_id: &str, selector: &str, text: &str) -> Result<(), WebGateError> {
+        self.ensure_enabled()?;
+        validate_session_id(session_id)?;
+        validate_selector(selector)?;
+        // Text is passed as a discrete argument, never through a shell.
+        let output = self.run(&["fill", "--session", session_id, selector, text])?;
+        self.expect_success(&output, "fill")?;
         Ok(())
     }
 
@@ -163,7 +163,7 @@ impl AgentBrowserSupervisor {
         self.ensure_enabled()?;
         validate_session_id(session_id)?;
         validate_selector(selector)?;
-        let output = self.run(&["text", "--session", session_id, selector])?;
+        let output = self.run(&["get", "text", selector, "--session", session_id])?;
         self.expect_success(&output, "get text")?;
         let text = output.stdout.trim();
         Ok(if text.is_empty() {
@@ -173,32 +173,32 @@ impl AgentBrowserSupervisor {
         })
     }
 
+    /// Wait for a selector to appear. The engine's default wait timeout
+    /// applies; the configured process timeout caps the subprocess.
     pub fn wait_for(
         &self,
         session_id: &str,
         selector: &str,
-        timeout: Duration,
+        _timeout: Duration,
     ) -> Result<(), WebGateError> {
         self.ensure_enabled()?;
         validate_session_id(session_id)?;
         validate_selector(selector)?;
-        let timeout_arg = timeout.as_secs().to_string();
-        let output = self.run(&[
-            "wait",
-            "--session",
-            session_id,
-            "--timeout",
-            &timeout_arg,
-            selector,
-        ])?;
+        let output = self.run(&["wait", selector, "--session", session_id])?;
         self.expect_success(&output, "wait")?;
         Ok(())
     }
 
-    fn session_profile(&self, profile_key: Option<&str>) -> Option<String> {
+    fn session_name(&self, profile_key: Option<&str>) -> String {
         match profile_key {
-            Some(key) => Some(key.to_string()),
-            None => self.config.profile_dir.clone(),
+            Some(key) => format!("webgate-{}", sanitize_session_component(key)),
+            None => {
+                let nanos = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                format!("webgate-{}-{nanos}", std::process::id())
+            }
         }
     }
 
@@ -233,6 +233,21 @@ impl AgentBrowserSupervisor {
             )))
         }
     }
+}
+
+/// Map a profile key to a safe session-name component: ASCII alphanumeric
+/// plus `-`/`_`; anything else becomes `-`. The `webgate-` prefix guarantees
+/// the name never starts with `-`.
+fn sanitize_session_component(key: &str) -> String {
+    key.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect()
 }
 
 /// Session ids are engine-generated tokens; reject anything that could be
@@ -347,13 +362,35 @@ mod tests {
     }
 
     #[test]
-    fn open_session_returns_id_and_passes_profile() {
-        let runner = Arc::new(FakeRunner::new(vec![ok("sess-42")]));
+    fn open_session_probes_engine_and_returns_stable_name() {
+        let runner = Arc::new(FakeRunner::new(vec![ok("{\"success\":true}")]));
         let supervisor = enabled_supervisor(runner.clone());
         let id = supervisor.open_session(Some("work")).unwrap();
-        assert_eq!(id, "sess-42");
+        assert_eq!(id, "webgate-work");
         let reqs = runner.requests();
-        assert_eq!(reqs[0].args, vec!["session", "open", "--profile", "work"]);
+        assert_eq!(reqs[0].args, vec!["session", "list", "--json"]);
+    }
+
+    #[test]
+    fn open_session_without_profile_returns_unique_name() {
+        let runner = Arc::new(FakeRunner::new(vec![ok("{}"), ok("{}")]));
+        let supervisor = enabled_supervisor(runner);
+        let a = supervisor.open_session(None).unwrap();
+        let b = supervisor.open_session(None).unwrap();
+        assert!(a.starts_with("webgate-") && b.starts_with("webgate-"));
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn open_session_reports_engine_failure() {
+        let runner = Arc::new(FakeRunner::new(vec![Ok(ProcessOutput {
+            stdout: String::new(),
+            stderr: "engine crashed".to_string(),
+            exit_code: Some(1),
+        })]));
+        let supervisor = enabled_supervisor(runner);
+        let err = supervisor.open_session(None).unwrap_err();
+        assert!(matches!(err, WebGateError::Upstream(_)));
     }
 
     #[test]
@@ -440,14 +477,6 @@ mod tests {
     }
 
     #[test]
-    fn open_session_with_empty_output_is_error() {
-        let runner = Arc::new(FakeRunner::new(vec![ok("")]));
-        let supervisor = enabled_supervisor(runner);
-        let err = supervisor.open_session(None).unwrap_err();
-        assert!(matches!(err, WebGateError::Upstream(_)));
-    }
-
-    #[test]
     fn discover_with_empty_output_degrades_to_none() {
         let runner = Arc::new(FakeRunner::new(vec![ok("")]));
         let supervisor = enabled_supervisor(runner);
@@ -461,7 +490,30 @@ mod tests {
         supervisor.close_session("sess-1").unwrap();
         assert_eq!(
             runner.requests()[0].args,
-            vec!["session", "close", "sess-1"]
+            vec!["close", "--session", "sess-1"]
+        );
+    }
+
+    #[test]
+    fn fill_passes_text_as_discrete_arg() {
+        let runner = Arc::new(FakeRunner::new(vec![ok("")]));
+        let supervisor = enabled_supervisor(runner.clone());
+        supervisor
+            .fill("sess-1", "#prompt", "hello; rm -rf /")
+            .unwrap();
+        assert_eq!(runner.requests()[0].args[4], "hello; rm -rf /");
+    }
+
+    #[test]
+    fn wait_builds_safe_args() {
+        let runner = Arc::new(FakeRunner::new(vec![ok("")]));
+        let supervisor = enabled_supervisor(runner.clone());
+        supervisor
+            .wait_for("sess-1", "#prompt", Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(
+            runner.requests()[0].args,
+            vec!["wait", "#prompt", "--session", "sess-1"]
         );
     }
 

@@ -101,7 +101,6 @@ struct LoggingConfig {
 struct BrowserFileConfig {
     automation_command: String,
     headless: bool,
-    session_root: String,
     max_sessions: usize,
     operation_timeout_seconds: u64,
     /// Lightpanda retrieval backend for the `web` connector.
@@ -114,7 +113,6 @@ impl Default for BrowserFileConfig {
         Self {
             automation_command: "agent-browser".to_string(),
             headless: true,
-            session_root: "./data/browser-sessions".to_string(),
             max_sessions: 4,
             operation_timeout_seconds: 120,
             lightpanda_command: "lightpanda".to_string(),
@@ -306,7 +304,6 @@ fn build_runtime(config: &FileConfig) -> WebGateRuntime {
             command: config.browser.automation_command.clone(),
             enabled: true,
             timeout: Duration::from_secs(config.browser.operation_timeout_seconds),
-            profile_dir: Some(config.browser.session_root.clone()),
             ..Default::default()
         },
         Arc::new(SystemProcessRunner),

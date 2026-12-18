@@ -104,7 +104,7 @@ impl BrowserBackend for AgentBrowserBackend {
         let session_id = session_id.to_string();
         let selector = selector.to_string();
         let text = text.to_string();
-        tokio::task::spawn_blocking(move || supervisor.type_text(&session_id, &selector, &text))
+        tokio::task::spawn_blocking(move || supervisor.fill(&session_id, &selector, &text))
             .await
             .map_err(|e| WebGateError::Upstream(format!("backend task failed: {e}")))?
     }
@@ -194,7 +194,7 @@ mod tests {
 
     #[tokio::test]
     async fn open_and_close_session() {
-        let runner = Arc::new(FakeRunner::new(vec![ok("sess-42"), ok("")]));
+        let runner = Arc::new(FakeRunner::new(vec![ok(""), ok("")]));
         let config = AgentBrowserConfig {
             enabled: true,
             ..Default::default()
@@ -210,7 +210,7 @@ mod tests {
             })
             .await
             .unwrap();
-        assert_eq!(session, "sess-42");
+        assert!(session.starts_with("webgate-"));
 
         backend.close_session(&session).await.unwrap();
     }
