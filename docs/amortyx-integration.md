@@ -4,14 +4,27 @@ WebGate exposes an OpenAI-compatible HTTP API that Amortyx can use as a web AI g
 
 ## Endpoint Configuration
 
-WebGate runs as a standalone service. Configure Amortyx to point to the WebGate endpoint:
+WebGate runs as a standalone service. Amortyx registers it as a generic
+`openai_compatible` provider entry (see
+`crates/amortyx-router/examples/production_config.yaml` in the Amortyx repo):
 
 ```yaml
-# Amortyx configuration example
-webgate:
-  endpoint: http://127.0.0.1:8787
-  api_key: ${WEBGATE_API_TOKEN}  # Optional, required for non-loopback
+# Amortyx router configuration example
+providers:
+  entries:
+    - name: "webgate"
+      provider_type: "openai_compatible"
+      base_url: "http://127.0.0.1:8787/v1"
+      api_key_env: "WEBGATE_API_TOKEN"  # omit if WebGate runs auth-free on loopback
+      models:
+        - name: "chatgpt"    # model IDs are WebGate provider IDs; see GET /v1/models
+        - name: "gemini"
 ```
+
+Amortyx appends the default `chat/completions` wire path to `base_url`, which
+matches WebGate's `POST /v1/chat/completions`. The bearer token from
+`api_key_env` is sent as `Authorization: Bearer <token>`, which WebGate
+validates when `WEBGATE_API_TOKEN` is set.
 
 ## Available Endpoints
 
