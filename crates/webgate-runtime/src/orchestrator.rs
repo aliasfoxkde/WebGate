@@ -263,9 +263,9 @@ impl WebGateRuntime {
                 return Ok(record);
             }
         }
-        let backend = backend.clone();
+        let backend_for_fetch = backend.clone();
         let url_str = url.as_str().to_string();
-        let page = tokio::task::spawn_blocking(move || backend.fetch(&url_str))
+        let page = tokio::task::spawn_blocking(move || backend_for_fetch.fetch(&url_str))
             .await
             .map_err(|e| WebGateError::Upstream(format!("web fetch task failed: {e}")))??;
         let record = normalize_record(page_to_record(backend.name(), url, page));
