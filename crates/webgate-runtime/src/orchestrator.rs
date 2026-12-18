@@ -267,8 +267,7 @@ impl WebGateRuntime {
         let url_str = url.as_str().to_string();
         let page = tokio::task::spawn_blocking(move || backend.fetch(&url_str))
             .await
-            .map_err(|e| WebGateError::Upstream(format!("web fetch task failed: {e}")))?
-        ?;
+            .map_err(|e| WebGateError::Upstream(format!("web fetch task failed: {e}")))??;
         let record = normalize_record(page_to_record(backend.name(), url, page));
         if let Ok(json) = serde_json::to_string(&record) {
             self.cache.insert(cache_key, json);

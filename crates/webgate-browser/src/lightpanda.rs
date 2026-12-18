@@ -10,8 +10,8 @@ use std::time::Duration;
 
 use webgate_core::WebGateError;
 
-use crate::process::{ProcessRequest, ProcessRunner};
 use crate::WebFetchBackend;
+use crate::process::{ProcessRequest, ProcessRunner};
 
 /// Configuration for the Lightpanda fetch adapter.
 #[derive(Clone, Debug)]
