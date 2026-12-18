@@ -7,11 +7,12 @@
 
 use std::sync::Arc;
 
+use webgate_browser::{FetchedPage, WebFetchBackend};
 use webgate_connectors::{ConnectorRegistry, EvidenceRecord, SearchRequest};
 use webgate_core::evidence::{canonicalize_url, content_hash};
 use webgate_core::{
     ChatCompletionChunk, ChatCompletionRequest, ImageAsset, ImageGenerationReply,
-    ImageGenerationRequest, Job, JobKind, WebGateError,
+    ImageGenerationRequest, Job, JobKind, OperationState, WebGateError,
 };
 use webgate_providers::{ProviderRegistry, ProviderReply};
 
@@ -31,6 +32,7 @@ pub struct WebGateRuntime {
     circuit_breaker: CircuitBreaker,
     artifacts: Option<ArtifactStore>,
     cache: TtlCache,
+    web_fetch: Option<Arc<dyn WebFetchBackend>>,
 }
 
 impl WebGateRuntime {
@@ -50,6 +52,7 @@ impl WebGateRuntime {
             circuit_breaker: CircuitBreaker::new(5),
             artifacts: None,
             cache: TtlCache::disabled(),
+            web_fetch: None,
         }
     }
 
@@ -65,6 +68,19 @@ impl WebGateRuntime {
     pub fn with_cache(mut self, cache: TtlCache) -> Self {
         self.cache = cache;
         self
+    }
+
+    /// Attach the engine-agnostic web retrieval backend (Lightpanda or an
+    /// optional engine). Without one, `fetch_web` reports
+    /// `BackendNotConfigured` instead of fabricating a page.
+    pub fn with_web_fetch(mut self, backend: Option<Arc<dyn WebFetchBackend>>) -> Self {
+        self.web_fetch = backend;
+        self
+    }
+
+    /// True when a web retrieval backend is attached.
+    pub fn has_web_fetch(&self) -> bool {
+        self.web_fetch.is_some()
     }
 
     pub fn artifacts(&self) -> Option<&ArtifactStore> {
@@ -89,6 +105,7 @@ impl WebGateRuntime {
             circuit_breaker: CircuitBreaker::new(5),
             artifacts: None,
             cache: TtlCache::disabled(),
+            web_fetch: None,
         }
     }
 
@@ -228,6 +245,37 @@ impl WebGateRuntime {
         Ok(record)
     }
 
+    /// Fetch a public page through the web retrieval backend (Lightpanda or an
+    /// optional engine). The backend is engine-agnostic; egress validation is
+    /// the caller's responsibility (HTTP/MCP facades validate before calling).
+    /// The raw rendered HTML is stored in `markdown` with `content_type`
+    /// `text/html` because no markdown converter is available.
+    pub async fn fetch_web(&self, url: url::Url) -> Result<EvidenceRecord, WebGateError> {
+        let backend = self.web_fetch.as_ref().ok_or_else(|| {
+            WebGateError::BackendNotConfigured(
+                "web retrieval backend is not configured".to_string(),
+            )
+        })?;
+        // Idempotent read: cache successful fetch results.
+        let cache_key = format!("fetch:web:{url}");
+        if let Some(cached) = self.cache.get(&cache_key) {
+            if let Ok(record) = serde_json::from_str::<EvidenceRecord>(&cached) {
+                return Ok(record);
+            }
+        }
+        let backend = backend.clone();
+        let url_str = url.as_str().to_string();
+        let page = tokio::task::spawn_blocking(move || backend.fetch(&url_str))
+            .await
+            .map_err(|e| WebGateError::Upstream(format!("web fetch task failed: {e}")))?
+        ?;
+        let record = normalize_record(page_to_record(backend.name(), url, page));
+        if let Ok(json) = serde_json::to_string(&record) {
+            self.cache.insert(cache_key, json);
+        }
+        Ok(record)
+    }
+
     /// Crawl a URL using the Crawl4AI sidecar.
     pub async fn crawl(
         &self,
@@ -289,6 +337,12 @@ impl WebGateRuntime {
         outcome
     }
 
+    /// Request cancellation of a durable job. Cancellation stops local work
+    /// when safe; it does not imply that a remote provider action was undone.
+    pub fn cancel_job(&self, job_id: uuid::Uuid) -> Result<(), WebGateError> {
+        self.jobs.cancel(job_id)
+    }
+
     /// Submit an asynchronous job. The job is inserted into the store and
     /// executed on a spawned task; poll `/v1/jobs/{id}` for the result.
     pub fn submit_job(
@@ -321,6 +375,10 @@ impl WebGateRuntime {
             Some(job) => job,
             None => return Ok(()),
         };
+        // A cancellation requested before the job started stops it here.
+        if job.state == OperationState::Canceled {
+            return Ok(());
+        }
         let result = match kind {
             JobKind::ChatCompletion => {
                 let request: ChatCompletionRequest =
@@ -390,6 +448,41 @@ impl WebGateRuntime {
         self.providers.find_for_model(model).ok_or_else(|| {
             WebGateError::BackendNotConfigured(format!("no provider registered for model {model}"))
         })
+    }
+}
+
+/// Convert a fetched page into a normalized evidence record. The raw HTML is
+/// stored in `markdown` with `content_type` `text/html`; the engine name is
+/// recorded in metadata for provenance.
+fn page_to_record(engine: &str, url: url::Url, page: FetchedPage) -> EvidenceRecord {
+    EvidenceRecord {
+        evidence_id: uuid::Uuid::new_v4().to_string(),
+        connector_id: "web".to_string(),
+        source_id: None,
+        canonical_url: url,
+        title: extract_html_title(&page.html),
+        author: None,
+        published_at: None,
+        retrieved_at: chrono::Utc::now().to_rfc3339(),
+        content_type: Some("text/html".to_string()),
+        markdown: Some(page.html),
+        content_hash: None,
+        metadata: serde_json::json!({ "engine": engine }),
+    }
+}
+
+/// Extract the `<title>` text from an HTML document. Returns `None` when no
+/// non-empty title is present. This is a best-effort scan, not a parser.
+fn extract_html_title(html: &str) -> Option<String> {
+    let lower = html.to_lowercase();
+    let start = lower.find("<title>")? + "<title>".len();
+    let rest = html.get(start..)?;
+    let end = rest.to_lowercase().find("</title>")?;
+    let title = rest[..end].trim();
+    if title.is_empty() {
+        None
+    } else {
+        Some(title.to_string())
     }
 }
 

@@ -265,6 +265,12 @@ impl JobStore {
         Ok(())
     }
 
+    /// Request cancellation of a job. Cancellation stops local work when safe;
+    /// it does not imply that a remote provider action was undone.
+    pub fn cancel(&self, job_id: Id) -> Result<(), WebGateError> {
+        self.update_state(job_id, OperationState::Canceled)
+    }
+
     pub fn list(&self) -> Vec<Job> {
         self.jobs.read().values().cloned().collect()
     }

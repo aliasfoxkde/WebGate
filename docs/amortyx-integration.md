@@ -35,21 +35,46 @@ Supported models depend on configured web-chat providers. List available models:
 GET /v1/models
 ```
 
-### Research Connectors
+### Research and Retrieval
 
-WebGate provides research connectors for GitHub, RSS, Reddit, and X. These are exposed through the MCP server and internal runtime, not directly via the OpenAI-compatible API.
-
-### Health Check
+WebGate exposes research connectors (GitHub, RSS, Reddit, X) and retrieval
+through dedicated endpoints, not the OpenAI-compatible chat API:
 
 ```
-GET /health
+POST /v1/research   # multi-source research job over enabled connectors
+POST /v1/fetch      # one-shot page fetch (raw HTML)
+POST /v1/crawl      # deep crawl via the Crawl4AI sidecar (if enabled)
 ```
 
-Returns `{"status": "ok", "service": "webgate"}`.
+### Jobs, Artifacts, and Images
+
+```
+GET  /v1/jobs            # list durable jobs
+POST /v1/jobs            # submit a job
+GET  /v1/jobs/{id}       # job status
+GET  /v1/artifacts       # list stored artifacts
+POST /v1/artifacts       # upload an artifact
+GET  /v1/artifacts/{id}  # fetch an artifact
+POST /v1/images/generations  # image generation (requires a provider that supports it)
+```
+
+### Health and Operations
+
+```
+GET /health     # liveness
+GET /ready      # readiness
+GET /metrics    # Prometheus metrics
+GET /v1/audit   # audit trail
+```
+
+`GET /health` returns `{"status": "ok", "service": "webgate"}`.
 
 ## Configuration
 
-Set environment variables before starting WebGate:
+WebGate reads a TOML config file (`config/webgate.toml`; see
+`config/webgate.example.toml`) for server, browser, Crawl4AI, connector,
+provider, and storage settings. Environment variables override the file, so
+container deployments can configure WebGate without mounting a config file.
 
 ```bash
 # Required
@@ -59,7 +84,7 @@ WEBGATE_PORT=8787
 # Optional: API authentication (required for non-loopback)
 WEBGATE_API_TOKEN=your-secret-token
 
-# Optional: Enable web-chat providers
+# Optional: Enable web-chat providers (comma-separated preset IDs, or "all")
 WEBGATE_WEBCHAT_PROVIDERS=chatgpt,gemini,claude
 
 # Optional: Enable data connectors
@@ -68,11 +93,13 @@ WEBGATE_REDDIT_ENABLED=true
 WEBGATE_X_BEARER_TOKEN=xxx
 WEBGATE_RSS_ENABLED=true
 
-# Optional: Crawl4AI sidecar
+# Optional: Crawl4AI sidecar (setting the URL enables it)
 WEBGATE_CRAWL4AI_URL=http://localhost:11235
 ```
 
-See `.env.example` for the complete list.
+See `.env.example` for the complete list. Provider and connector enablement
+can also be set in the config file (`[providers] enabled`, `[connectors]
+enabled`); environment variables take precedence.
 
 ## Starting the Service
 
@@ -119,6 +146,6 @@ curl -X POST http://127.0.0.1:8787/v1/chat/completions \
 ## Troubleshooting
 
 - **401 Unauthorized**: Set `WEBGATE_API_TOKEN` and include it in the `Authorization` header.
-- **503 Service Unavailable**: No provider configured. Set `WEBGATE_WEBCHAT_PROVIDERS`.
+- **503 Service Unavailable**: No provider configured. Set `WEBGATE_WEBCHAT_PROVIDERS` or `[providers] enabled` in the config file.
 - **Model not found**: Check `GET /v1/models` for available models.
-- **Browser backend errors**: Ensure `agent-browser` is installed and in PATH.
+- **Browser backend errors**: Ensure `agent-browser` is installed and in PATH (or set `WEBGATE_AGENT_BROWSER_BIN`).

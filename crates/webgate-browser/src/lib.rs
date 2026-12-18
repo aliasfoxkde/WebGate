@@ -23,6 +23,19 @@ pub use optional_engine::{OptionalEngine, OptionalEngineConfig, OptionalEngineFe
 pub use process::{ProcessOutput, ProcessRequest, ProcessRunner, SystemProcessRunner};
 pub use supervisor::{AgentBrowserConfig, AgentBrowserSupervisor, PageSnapshot};
 
+/// Engine-agnostic one-shot page retrieval backend.
+///
+/// Implementations drive a headless engine CLI (Lightpanda, Ladybird, Obscura)
+/// and return the raw rendered document. Deeper SSRF checks belong to the
+/// retrieval orchestrator, not the backend. Keeping this trait engine-agnostic
+/// means no retrieval caller hard-codes a specific browser engine.
+pub trait WebFetchBackend: Send + Sync {
+    /// Stable backend name for metadata and error messages.
+    fn name(&self) -> &str;
+    /// Fetch a URL and return its rendered document.
+    fn fetch(&self, url: &str) -> Result<FetchedPage, WebGateError>;
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BrowserEngine {

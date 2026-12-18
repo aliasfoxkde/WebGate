@@ -11,6 +11,7 @@ use std::time::Duration;
 use webgate_core::WebGateError;
 
 use crate::process::{ProcessRequest, ProcessRunner};
+use crate::WebFetchBackend;
 
 /// Configuration for the Lightpanda fetch adapter.
 #[derive(Clone, Debug)]
@@ -99,6 +100,16 @@ fn validate_url(url: &str) -> Result<(), WebGateError> {
         _ => Err(WebGateError::InvalidRequest(format!(
             "lightpanda fetch requires an http(s) url: {url}"
         ))),
+    }
+}
+
+impl WebFetchBackend for LightpandaFetchAdapter {
+    fn name(&self) -> &str {
+        "lightpanda"
+    }
+
+    fn fetch(&self, url: &str) -> Result<FetchedPage, WebGateError> {
+        LightpandaFetchAdapter::fetch(self, url)
     }
 }
 

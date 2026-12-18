@@ -443,7 +443,15 @@ async fn fetch(
             return error_response(&WebGateError::InvalidRequest(format!("invalid url: {e}")));
         }
     };
-    match state.runtime.fetch_evidence(&req.connector, url).await {
+    // Connector "web" routes to the engine-agnostic retrieval backend
+    // (Lightpanda or an optional engine); other connectors route to their
+    // registered source connector.
+    let fetch_result = if req.connector == "web" {
+        state.runtime.fetch_web(url).await
+    } else {
+        state.runtime.fetch_evidence(&req.connector, url).await
+    };
+    match fetch_result {
         Ok(record) => {
             tracing::debug!(connector = %req.connector, url = %safe_url, "fetch completed");
             state.record_audit(

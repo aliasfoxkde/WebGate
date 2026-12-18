@@ -17,6 +17,10 @@ services:
       WEBGATE_API_TOKEN: "${WEBGATE_API_TOKEN:-}"
     volumes:
       - webgate-data:/data
+      # Optional: mount a config file. Environment variables override the
+      # file, so a config mount is only needed for settings without an
+      # env-var equivalent.
+      # - ./webgate.toml:/app/config/webgate.toml:ro
     restart: unless-stopped
 
   # Optional Crawl4AI sidecar for deep crawling/extraction. WebGate reaches it

@@ -1,4 +1,5 @@
 # Copy to config/webgate.toml. Never commit secrets or browser state.
+# Environment variables override these values (see .env.example).
 [server]
 host = "127.0.0.1"
 port = 8787
@@ -10,8 +11,6 @@ level = "info"
 
 [browser]
 automation_command = "agent-browser"
-default_engine = "chromium"
-lightpanda_command = "lightpanda"
 headless = true
 session_root = "./data/browser-sessions"
 max_sessions = 4
@@ -23,8 +22,14 @@ base_url = "http://127.0.0.1:11235"
 # Token is supplied by WEBGATE_CRAWL4AI_TOKEN.
 
 [connectors]
-enabled = ["web", "github", "rss"]
+# Valid IDs: github, rss, reddit, x. Credentials via WEBGATE_GITHUB_TOKEN /
+# WEBGATE_X_BEARER_TOKEN.
+enabled = ["github", "rss"]
+
+[providers]
+# Preset IDs: chatgpt, gemini, claude, perplexity, deepseek, grok, kimi, glm.
+# Override with WEBGATE_WEBCHAT_PROVIDERS.
+enabled = []
 
 [storage]
-database_url = "sqlite://./data/webgate.db"
 artifact_root = "./data/artifacts"

@@ -14,6 +14,7 @@ use std::time::Duration;
 use webgate_core::WebGateError;
 
 use crate::process::{ProcessRequest, ProcessRunner};
+use crate::{FetchedPage, WebFetchBackend};
 
 /// Which optional engine to drive.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -124,6 +125,16 @@ fn validate_url(url: &str) -> Result<(), WebGateError> {
         _ => Err(WebGateError::InvalidRequest(format!(
             "optional engine fetch requires an http(s) url: {url}"
         ))),
+    }
+}
+
+impl WebFetchBackend for OptionalEngineFetchAdapter {
+    fn name(&self) -> &str {
+        self.config.engine.name()
+    }
+
+    fn fetch(&self, url: &str) -> Result<FetchedPage, WebGateError> {
+        OptionalEngineFetchAdapter::fetch(self, url)
     }
 }
 

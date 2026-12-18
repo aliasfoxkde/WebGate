@@ -23,6 +23,11 @@ WebGate exposes OpenAI-compatible interfaces first, with WebGate-specific extens
 | POST | `/v1/research` | Evidence retrieval through a configured connector |
 | POST | `/v1/fetch` | SSRF-validated single-URL evidence retrieval |
 | POST | `/v1/crawl` | Crawl4AI sidecar crawl (when configured) |
+| POST | `/v1/images/generations` | Image generation (requires a provider that supports it) |
+| GET/POST | `/v1/jobs` | List / submit durable jobs |
+| GET | `/v1/jobs/{id}` | Job status |
+| GET/POST | `/v1/artifacts` | List / upload artifacts |
+| GET/DELETE | `/v1/artifacts/{id}` | Download / delete an artifact |
 | GET | `/v1/audit` | Recent audit entries (bearer-guarded) |
 
 Chat returns `503 provider_not_configured` until a provider is registered; WebGate never fabricates completions. All `/v1` routes require the bearer token when `WEBGATE_API_TOKEN` is set. URL-fetching endpoints validate against the egress policy before any network egress.

@@ -1,22 +1,29 @@
 # MCP integration
 
-WebGate will expose a first-party Model Context Protocol server over stdio for local agents and Streamable HTTP for trusted remote clients. Both transports call the same runtime and policy layer as the HTTP API.
+WebGate exposes a first-party Model Context Protocol server over stdio for local agents and Streamable HTTP for trusted remote clients. Both transports call the same runtime and policy layer as the HTTP API.
 
 ## Tool groups
+
+Implemented tools (only configured capabilities appear in `tools/list`):
 
 | Tool | Purpose | Side effects |
 |---|---|---|
 | `webgate.sources.list` | Discover connectors | Read |
+| `webgate.providers.list` | Discover providers/capabilities | Read |
 | `webgate.web.search` | Search enabled sources | Read |
 | `webgate.web.fetch` | Fetch a URL | Network read |
+| `webgate.crawl` | Start a bounded crawl job | Job creation |
+| `webgate.providers.chat` | Provider-backed chat | External submission |
+
+Planned tools (not yet implemented):
+
+| Tool | Purpose | Side effects |
+|---|---|---|
 | `webgate.web.scrape` | Render/extract a page | Network read/browser |
-| `webgate.web.crawl` | Start a bounded crawl job | Job creation |
 | `webgate.web.extract` | Extract fields from evidence | Read/compute |
 | `webgate.research.start` | Start multi-source research | Job creation |
 | `webgate.jobs.get` | Inspect job/evidence | Read |
 | `webgate.jobs.cancel` | Request cancellation | State change |
-| `webgate.providers.list` | Discover providers/capabilities | Read |
-| `webgate.providers.chat` | Provider-backed chat | External submission |
 | `webgate.images.generate` | Generate image | External submission |
 | `webgate.artifacts.get` | Read artifact metadata/content | Read |
 

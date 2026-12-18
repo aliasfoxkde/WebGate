@@ -28,11 +28,11 @@ Exit: fake adapters exercise routing, jobs, cancellation, recovery without exter
 
 - [x] agent-browser discovery, version check, supervised sessions, typed command interface.
 - [x] Browser engine capability declarations and session ownership.
-- [x] Lightpanda fetch/Markdown adapter.
-- [x] Chromium persistent profiles for authenticated provider sessions.
+- [x] Lightpanda fetch adapter (raw HTML; capability-gated, fake-runner tested; not yet wired into the runtime).
+- [x] Persistent browser profiles via the agent-browser supervisor (session_root).
 - [x] Generic selector-based adapter for simple web chats.
 - [x] Provider-specific send correlation/completion detection.
-- [x] Initial ChatGPT and Gemini adapters; then Claude, DeepSeek, Grok, Kimi, GLM as independently tested adapters.
+- [x] Provider presets (ChatGPT, Gemini, Claude, Perplexity, DeepSeek, Grok, Kimi, GLM) as operator-tunable generic-adapter configs; provider-specific adapters remain future work.
 - [x] Image provider and artifact validation contracts.
 
 Exit: one provider handles streaming/non-streaming requests with session isolation, quota detection, and safe recovery.
@@ -47,7 +47,7 @@ Exit: one provider handles streaming/non-streaming requests with session isolati
 - [x] Reddit connector via authorized API.
 - [x] X connector via operator-authorized API.
 - [x] Multi-source research jobs and evidence export.
-- [x] Screenshot/PDF/image/raw-page artifact storage.
+- [x] Screenshot/PDF/image/download artifact storage with retention.
 
 Exit: research job retrieves from two connector classes and returns cited normalized records independently of synthesis.
 
@@ -71,8 +71,8 @@ Exit: independently managed service behind Amortyx or direct local clients.
 - [x] Fetch/extraction cache and safe idempotent request cache.
 - [x] Optional local search/vector index.
 - [x] Ladybird/Obscura backends where capabilities justify them.
-- [x] Image/audio/video provider capabilities and artifacts.
-- [x] Multi-user identity/session isolation.
+- [ ] Image/audio/video provider capabilities and artifacts (contracts exist; no provider implements image generation yet).
+- [ ] Multi-user identity/session isolation.
 - [x] Reproducible multi-platform releases and containers.
 
 Priority rule: do not add provider logos before runtime, recovery, evidence, security, and testing contracts are solid.

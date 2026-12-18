@@ -9,7 +9,8 @@ use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
 use webgate_api::ApiConfig;
 use webgate_browser::{
-    AgentBrowserBackend, AgentBrowserConfig, AgentBrowserSupervisor, SystemProcessRunner,
+    AgentBrowserBackend, AgentBrowserConfig, AgentBrowserSupervisor, LightpandaConfig,
+    LightpandaFetchAdapter, SystemProcessRunner, WebFetchBackend,
 };
 use webgate_connectors::{
     ConnectorRegistry, Crawl4AiClient, Crawl4AiConfig, GitHubConfig, GitHubConnector, RedditConfig,
@@ -98,22 +99,25 @@ struct LoggingConfig {
 #[serde(default)]
 struct BrowserFileConfig {
     automation_command: String,
-    lightpanda_command: String,
     headless: bool,
     session_root: String,
     max_sessions: usize,
     operation_timeout_seconds: u64,
+    /// Lightpanda retrieval backend for the `web` connector.
+    lightpanda_command: String,
+    lightpanda_enabled: bool,
 }
 
 impl Default for BrowserFileConfig {
     fn default() -> Self {
         Self {
             automation_command: "agent-browser".to_string(),
-            lightpanda_command: "lightpanda".to_string(),
             headless: true,
             session_root: "./data/browser-sessions".to_string(),
             max_sessions: 4,
             operation_timeout_seconds: 120,
+            lightpanda_command: "lightpanda".to_string(),
+            lightpanda_enabled: false,
         }
     }
 }
@@ -149,7 +153,6 @@ struct ProvidersFileConfig {
 #[derive(Debug, Deserialize)]
 #[serde(default)]
 struct StorageFileConfig {
-    database_url: String,
     artifact_root: String,
     artifact_retention_secs: u64,
     artifact_max_bytes: u64,
@@ -158,7 +161,6 @@ struct StorageFileConfig {
 impl Default for StorageFileConfig {
     fn default() -> Self {
         Self {
-            database_url: String::new(),
             artifact_root: "./data/artifacts".to_string(),
             artifact_retention_secs: 7 * 24 * 60 * 60,
             artifact_max_bytes: 1024 * 1024 * 1024,
@@ -166,16 +168,88 @@ impl Default for StorageFileConfig {
     }
 }
 
-/// Load the config file. Returns defaults when no file is present.
+/// Load the config file, then apply environment overrides. Returns defaults
+/// when no file is present.
 fn load_config() -> FileConfig {
     let path =
         std::env::var("WEBGATE_CONFIG").unwrap_or_else(|_| "config/webgate.toml".to_string());
-    match std::fs::read_to_string(&path) {
+    let mut config = match std::fs::read_to_string(&path) {
         Ok(text) => toml::from_str(&text).unwrap_or_else(|e| {
             eprintln!("warning: failed to parse {path}: {e}; using defaults");
             FileConfig::default()
         }),
         Err(_) => FileConfig::default(),
+    };
+    apply_env_overrides(&mut config);
+    config
+}
+
+/// Apply environment overrides on top of the config file. Environment
+/// variables win so container deployments can configure WebGate without
+/// mounting a config file. Unset variables leave the file value in place.
+fn apply_env_overrides(config: &mut FileConfig) {
+    if let Ok(level) = std::env::var("WEBGATE_LOG") {
+        if !level.trim().is_empty() {
+            config.logging.level = level;
+        }
+    }
+    if let Ok(bin) = std::env::var("WEBGATE_AGENT_BROWSER_BIN") {
+        if !bin.trim().is_empty() {
+            config.browser.automation_command = bin;
+        }
+    }
+    if let Ok(max) = std::env::var("WEBGATE_MAX_BROWSER") {
+        if let Ok(n) = max.trim().parse::<usize>() {
+            config.browser.max_sessions = n;
+        }
+    }
+    if let Ok(bin) = std::env::var("WEBGATE_LIGHTPANDA_BIN") {
+        if !bin.trim().is_empty() {
+            config.browser.lightpanda_command = bin;
+        }
+    }
+    if let Ok(value) = std::env::var("WEBGATE_LIGHTPANDA_ENABLED") {
+        config.browser.lightpanda_enabled = matches!(
+            value.trim().to_lowercase().as_str(),
+            "true" | "1" | "yes" | "on"
+        );
+    }
+    if let Ok(url) = std::env::var("WEBGATE_CRAWL4AI_URL") {
+        if !url.trim().is_empty() {
+            config.crawl4ai.base_url = url;
+            config.crawl4ai.enabled = true;
+        }
+    }
+    if let Ok(list) = std::env::var("WEBGATE_WEBCHAT_PROVIDERS") {
+        let ids: Vec<String> = list
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if ids.iter().any(|id| id == "all") {
+            config.providers.enabled = builtin_presets()
+                .into_iter()
+                .map(|p| p.provider_id)
+                .collect();
+        } else {
+            config.providers.enabled = ids;
+        }
+    }
+    for (var, id) in [
+        ("WEBGATE_REDDIT_ENABLED", "reddit"),
+        ("WEBGATE_RSS_ENABLED", "rss"),
+    ] {
+        if let Ok(value) = std::env::var(var) {
+            let enabled = matches!(
+                value.trim().to_lowercase().as_str(),
+                "true" | "1" | "yes" | "on"
+            );
+            if enabled && !config.connectors.enabled.iter().any(|c| c == id) {
+                config.connectors.enabled.push(id.to_string());
+            } else if !enabled {
+                config.connectors.enabled.retain(|c| c != id);
+            }
+        }
     }
 }
 
@@ -268,6 +342,21 @@ fn build_runtime(config: &FileConfig) -> WebGateRuntime {
         )));
     }
 
+    // Lightpanda web retrieval backend (optional, capability-gated).
+    let web_fetch: Option<Arc<dyn WebFetchBackend>> = if config.browser.lightpanda_enabled {
+        Some(Arc::new(LightpandaFetchAdapter::new(
+            LightpandaConfig {
+                command: config.browser.lightpanda_command.clone(),
+                enabled: true,
+                timeout: Duration::from_secs(config.browser.operation_timeout_seconds),
+                ..Default::default()
+            },
+            Arc::new(SystemProcessRunner),
+        )))
+    } else {
+        None
+    };
+
     // Crawl4AI sidecar (optional).
     let crawl4ai = if config.crawl4ai.enabled {
         Some(Arc::new(Crawl4AiClient::new(
@@ -327,6 +416,7 @@ fn build_runtime(config: &FileConfig) -> WebGateRuntime {
     WebGateRuntime::new_with_job_store(providers, connectors, scheduler, crawl4ai, jobs)
         .with_artifacts(artifacts)
         .with_cache(cache)
+        .with_web_fetch(web_fetch)
 }
 
 fn api_config(config: &FileConfig) -> ApiConfig {
@@ -405,6 +495,16 @@ fn doctor() {
         );
     } else {
         println!("  crawl4ai sidecar: disabled (set [crawl4ai] enabled = true to enable)");
+    }
+    if config.browser.lightpanda_enabled {
+        println!(
+            "  lightpanda retrieval: {} (web connector enabled)",
+            redact_url(&config.browser.lightpanda_command)
+        );
+    } else {
+        println!(
+            "  lightpanda retrieval: disabled (set [browser] lightpanda_enabled = true to enable)"
+        );
     }
     println!("  egress policy: default (loopback, private, link-local, and metadata IPs blocked)");
 }
