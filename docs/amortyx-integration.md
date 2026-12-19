@@ -162,3 +162,19 @@ curl -X POST http://127.0.0.1:8787/v1/chat/completions \
 - **503 Service Unavailable**: No provider configured. Set `WEBGATE_WEBCHAT_PROVIDERS` or `[providers] enabled` in the config file.
 - **Model not found**: Check `GET /v1/models` for available models.
 - **Browser backend errors**: Ensure `agent-browser` is installed and in PATH (or set `WEBGATE_AGENT_BROWSER_BIN`).
+- **Cloudflare challenge / "Wait timed out"**: The web-chat providers (chatgpt, claude, gemini) are served by headless Chromium through agent-browser. Cloudflare's bot detection blocks headless Chromium on these sites: the challenge page never resolves, and the input selector never appears. This is an environmental blocker, not a WebGate defect. The integration plumbing (router → WebGate → agent-browser) is verified; the provider page load is what fails. Options: (a) run agent-browser headed on a real display, (b) use a provider with an official API instead of the web UI, (c) wait for Cloudflare policy changes. Do not attempt to bypass the challenge — that would violate the provider's terms.
+
+## Deployment state (2026-12-19)
+
+WebGate is deployed as a systemd user service on this host:
+
+- Binary: `~/.local/bin/webgate` (release build from `main`).
+- Unit: `~/.config/systemd/user/webgate.service`, port 18800, loopback.
+- Env: `~/.config/webgate/webgate.env` (token, enabled providers, log level).
+- Amortyx router: `webgate` provider entry added to `/var/tmp/amortyx-router-dev.toml`
+  (base_url `http://127.0.0.1:18800/v1`, `api_key_env: WEBGATE_API_TOKEN`),
+  allow-list updated in `~/.config/amortyx/router-provider-policy.env`,
+  token added to `~/.config/amortyx/router-credentials.env`.
+- Verified: router registers the provider, `GET /v1/models` lists `chatgpt`
+  through the router, and a chat request is forwarded to WebGate and processed.
+  The chatgpt provider page load is blocked by Cloudflare (see Troubleshooting).
