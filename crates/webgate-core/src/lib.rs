@@ -165,33 +165,6 @@ pub struct Capabilities {
     pub usage_reporting: bool,
 }
 
-/// Normalized evidence record from a source connector or retrieval backend.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Evidence {
-    pub evidence_id: Id,
-    pub source_id: String,
-    pub connector_id: String,
-    pub canonical_url: String,
-    pub title: Option<String>,
-    pub author: Option<String>,
-    pub published_at: Option<String>,
-    pub retrieved_at: String,
-    pub content_type: Option<String>,
-    pub markdown: Option<String>,
-    pub content_hash: Option<String>,
-    pub citations: Vec<Citation>,
-    pub metadata: Value,
-}
-
-/// A citation extracted from or associated with evidence.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Citation {
-    pub citation_id: Id,
-    pub url: String,
-    pub title: Option<String>,
-    pub snippet: Option<String>,
-    pub locator: Option<String>,
-}
 
 /// An artifact produced by a browser, crawler, or provider operation.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -347,28 +320,6 @@ mod tests {
         assert_eq!(parsed, state);
     }
 
-    #[test]
-    fn evidence_roundtrips() {
-        let evidence = Evidence {
-            evidence_id: uuid::Uuid::new_v4(),
-            source_id: "src-1".to_string(),
-            connector_id: "conn-1".to_string(),
-            canonical_url: "https://example.com".to_string(),
-            title: Some("Example".to_string()),
-            author: None,
-            published_at: Some("2026-01-01T00:00:00Z".to_string()),
-            retrieved_at: "2026-01-02T00:00:00Z".to_string(),
-            content_type: Some("text/html".to_string()),
-            markdown: Some("# Example".to_string()),
-            content_hash: Some("abc123".to_string()),
-            citations: vec![],
-            metadata: serde_json::json!({"key": "value"}),
-        };
-        let json = serde_json::to_string(&evidence).unwrap();
-        let parsed: Evidence = serde_json::from_str(&json).unwrap();
-        assert_eq!(parsed.evidence_id, evidence.evidence_id);
-        assert_eq!(parsed.canonical_url, "https://example.com");
-    }
 
     #[test]
     fn outcome_retry_safety() {
