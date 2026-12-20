@@ -165,7 +165,6 @@ pub struct Capabilities {
     pub usage_reporting: bool,
 }
 
-
 /// An artifact produced by a browser, crawler, or provider operation.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Artifact {
@@ -319,7 +318,6 @@ mod tests {
         let parsed: OperationState = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed, state);
     }
-
 
     #[test]
     fn outcome_retry_safety() {
