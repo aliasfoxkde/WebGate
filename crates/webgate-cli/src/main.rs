@@ -692,7 +692,11 @@ mod tests {
         assert_eq!(preset.input_selector, "#custom-input");
         assert_eq!(preset.send_selector, "#custom-send");
         // Unset fields retain defaults.
-        assert!(preset.response_selector.contains("data-message-author-role"));
+        assert!(
+            preset
+                .response_selector
+                .contains("data-message-author-role")
+        );
     }
 
     #[test]
