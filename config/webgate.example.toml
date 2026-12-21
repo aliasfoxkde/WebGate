@@ -30,6 +30,14 @@ enabled = ["github", "rss"]
 # Override with WEBGATE_WEBCHAT_PROVIDERS.
 enabled = []
 
+# Per-provider selector overrides for sites whose DOM differs from the preset.
+# All fields optional; unset fields retain preset defaults.
+# [providers.overrides.glm]
+# input_selector = "textarea"
+# send_selector = "button[aria-label='发送']"
+# response_selector = ".message-content"
+# completion_markers = ["完成", "done"]
+
 [image_provider]
 # OpenAI-compatible image generation provider (DALL-E, local Stable Diffusion, etc.).
 # Override with WEBGATE_IMAGE_PROVIDER_URL and WEBGATE_IMAGE_PROVIDER_TOKEN.

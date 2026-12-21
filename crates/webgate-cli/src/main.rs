@@ -2,6 +2,7 @@ use anyhow::Result;
 use axum::serve;
 use clap::{Parser, Subcommand};
 use serde::Deserialize;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -147,6 +148,22 @@ struct ConnectorsFileConfig {
 #[serde(default)]
 struct ProvidersFileConfig {
     enabled: Vec<String>,
+    /// Per-provider selector/marker overrides keyed by provider ID.
+    /// Applied on top of the built-in preset when the provider is enabled.
+    #[serde(default)]
+    overrides: HashMap<String, ProviderOverride>,
+}
+
+/// Per-provider overrides for web-chat adapter selectors and markers.
+/// All fields are optional; unset fields retain the preset defaults.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct ProviderOverride {
+    input_selector: Option<String>,
+    send_selector: Option<String>,
+    response_selector: Option<String>,
+    completion_markers: Option<Vec<String>>,
+    quota_markers: Option<Vec<String>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -311,7 +328,7 @@ fn build_runtime(config: &FileConfig) -> WebGateRuntime {
     let browser_backend: Arc<dyn webgate_browser::BrowserBackend> =
         Arc::new(AgentBrowserBackend::new(supervisor));
 
-    // Register enabled provider presets.
+    // Register enabled provider presets, applying per-provider overrides.
     for mut preset in builtin_presets() {
         if config
             .providers
@@ -320,6 +337,24 @@ fn build_runtime(config: &FileConfig) -> WebGateRuntime {
             .any(|id| id == &preset.provider_id)
         {
             preset.enabled = true;
+            // Apply operator overrides for selectors and markers.
+            if let Some(override_cfg) = config.providers.overrides.get(&preset.provider_id) {
+                if let Some(sel) = &override_cfg.input_selector {
+                    preset.input_selector = sel.clone();
+                }
+                if let Some(sel) = &override_cfg.send_selector {
+                    preset.send_selector = sel.clone();
+                }
+                if let Some(sel) = &override_cfg.response_selector {
+                    preset.response_selector = sel.clone();
+                }
+                if let Some(markers) = &override_cfg.completion_markers {
+                    preset.completion_markers = markers.clone();
+                }
+                if let Some(markers) = &override_cfg.quota_markers {
+                    preset.quota_markers = markers.clone();
+                }
+            }
             providers.register(Arc::new(GenericWebChatAdapter::new(
                 preset,
                 browser_backend.clone(),
@@ -620,4 +655,55 @@ fn env_usize(key: &str, default: usize) -> usize {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(default)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn provider_override_applies_to_preset() {
+        let mut config = FileConfig::default();
+        config.providers.enabled = vec!["chatgpt".to_string()];
+        config.providers.overrides.insert(
+            "chatgpt".to_string(),
+            ProviderOverride {
+                input_selector: Some("#custom-input".to_string()),
+                send_selector: Some("#custom-send".to_string()),
+                ..Default::default()
+            },
+        );
+
+        // Simulate the registration loop logic.
+        let mut preset = builtin_presets()
+            .into_iter()
+            .find(|p| p.provider_id == "chatgpt")
+            .expect("chatgpt preset exists");
+        preset.enabled = true;
+        if let Some(override_cfg) = config.providers.overrides.get(&preset.provider_id) {
+            if let Some(sel) = &override_cfg.input_selector {
+                preset.input_selector = sel.clone();
+            }
+            if let Some(sel) = &override_cfg.send_selector {
+                preset.send_selector = sel.clone();
+            }
+        }
+
+        assert_eq!(preset.input_selector, "#custom-input");
+        assert_eq!(preset.send_selector, "#custom-send");
+        // Unset fields retain defaults.
+        assert!(preset.response_selector.contains("data-message-author-role"));
+    }
+
+    #[test]
+    fn provider_override_absent_retains_defaults() {
+        let preset = builtin_presets()
+            .into_iter()
+            .find(|p| p.provider_id == "chatgpt")
+            .expect("chatgpt preset exists");
+
+        // No override configured; preset retains built-in selectors.
+        assert!(preset.input_selector.contains("textarea"));
+        assert!(preset.send_selector.contains("submit"));
+    }
 }

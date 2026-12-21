@@ -115,11 +115,19 @@ impl GenericWebChatAdapter {
     async fn poll_response(&self, session: &str) -> Result<String, WebGateError> {
         let mut previous = String::new();
         for _ in 0..self.config.max_polls {
-            let text = self
+            // Tolerate missing response element during initial render; the
+            // provider may not have created the container yet after submit.
+            let text = match self
                 .backend
                 .get_text(session, &self.config.response_selector)
-                .await?
-                .unwrap_or_default();
+                .await
+            {
+                Ok(t) => t.unwrap_or_default(),
+                Err(WebGateError::Upstream(ref msg)) if msg.contains("Element not found") => {
+                    String::new()
+                }
+                Err(e) => return Err(e),
+            };
 
             if self.contains_any(&text, &self.config.quota_markers) {
                 // Surface the provider's usage limit; never bypass it.
