@@ -77,3 +77,17 @@ Image generation should be a separate driver/capability. It has different comple
 ## Generic adapter
 
 A configurable selector/DOM adapter can support simple chat pages, but it is a fallback—not the primary implementation for complex providers. It must still implement correlation, completion state, quota detection, and safe recovery. Provider-specific adapters are justified where UI semantics require them.
+
+### Selector overrides
+
+Built-in presets ship generic CSS selectors that may not match every provider's DOM. Operators can override selectors and markers per provider via `[providers.overrides.<id>]` in the config file:
+
+```toml
+[providers.overrides.glm]
+input_selector = "textarea"
+send_selector = "button[aria-label='发送']"
+response_selector = ".assistant-message-item__main"
+completion_markers = ["完成", "done"]
+```
+
+All fields are optional; unset fields retain the preset defaults. The response poller tolerates a missing response element during initial render (the provider may not have created the container yet after submit).
